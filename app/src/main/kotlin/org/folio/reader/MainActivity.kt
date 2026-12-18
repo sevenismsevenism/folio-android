@@ -41,6 +41,7 @@ import android.widget.TableRow
 import android.widget.TextView
 import android.widget.Toast
 import kotlin.concurrent.thread
+import java.util.Locale
 
 private data class Palette(
     val bg: Int,
