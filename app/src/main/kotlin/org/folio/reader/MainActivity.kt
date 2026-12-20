@@ -1260,7 +1260,7 @@ class MainActivity : Activity() {
                     setPadding(dp(12), dp(4), dp(8), dp(4))
                     setOnClickListener {
                         bookmarks.removeAt(idx)
-                        FolioCore.saveBookmarks(this, bookmarks)
+                        FolioCore.saveBookmarks(this@MainActivity, bookmarks)
                         renderCurrentScreen()
                     }
                 })
