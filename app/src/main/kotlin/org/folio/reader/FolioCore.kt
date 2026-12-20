@@ -33,6 +33,7 @@ import java.util.TimeZone
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 import javax.net.ssl.SNIHostName
@@ -101,7 +102,6 @@ data class FormField(
 )
 
 object FolioCore {
-    // Triple backticks written via Unicode escape to avoid parser conflicts
     const val FENCE = "\u0060\u0060\u0060"
 
     private const val PREF_FILE = "folio_store_v1"
@@ -725,13 +725,13 @@ object FolioCore {
         val qHost = "_folio.${host.trim().trimEnd('.')}"
         val exec = Executors.newSingleThreadExecutor()
         val latch = CountDownLatch(1)
-        @Volatile var result: ByteArray? = null
+        val resultRef = AtomicReference<ByteArray?>(null)
         return try {
             DnsResolver.getInstance().rawQuery(
                 null, qHost, DnsResolver.CLASS_IN, 16, DnsResolver.FLAG_EMPTY, exec, null,
                 object : DnsResolver.Callback<ByteArray> {
                     override fun onAnswer(answer: ByteArray, rcode: Int) {
-                        if (rcode == 0) result = answer
+                        if (rcode == 0) resultRef.set(answer)
                         latch.countDown()
                     }
                     override fun onError(error: DnsResolver.DnsException) {
@@ -740,7 +740,7 @@ object FolioCore {
                 }
             )
             latch.await(4, TimeUnit.SECONDS)
-            val pkt = result ?: return null
+            val pkt = resultRef.get() ?: return null
             val records = parseDnsTxtRecords(pkt)
             val match = records.firstOrNull { it.contains("v=folio1") } ?: return null
             val k = Regex("\\bk=([a-z2-7]+)", RegexOption.IGNORE_CASE).find(match)?.groupValues?.get(1)
