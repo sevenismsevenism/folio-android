@@ -32,6 +32,8 @@ import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowInsets
 import android.view.WindowInsetsController
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.HorizontalScrollView
@@ -216,6 +218,8 @@ class MainActivity : Activity() {
     private fun buildShell() {
         rootLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            isFocusable = true
+            isFocusableInTouchMode = true
             layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT)
         }
         rootLayout.setOnApplyWindowInsetsListener { v, insets ->
@@ -433,28 +437,44 @@ class MainActivity : Activity() {
         val addrPill = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), dp(6), dp(12), dp(6))
+            setPadding(dp(8), dp(2), dp(10), dp(2))
             background = box(p.surface, p.border, 99, 2)
             layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
-            setOnClickListener { openScreen(Screen.ADDRESS) }
         }
         addrPill.addView(TextView(this).apply {
             text = currentBadge
             setTextColor(badgeColor)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-            setPadding(dp(7), dp(2), dp(7), dp(2))
+            setPadding(dp(7), dp(3), dp(7), dp(3))
             background = box(p.bg, badgeColor, 99, 1)
+            setOnClickListener { openScreen(Screen.ADDRESS) }
         })
-        addrPill.addView(TextView(this).apply {
-            text = currentUri
+        addrPill.addView(EditText(this).apply {
+            setText(currentUri)
             setTextColor(p.text)
+            setHintTextColor(p.muted)
+            hint = "gemini://, folio://, or /path"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             typeface = Typeface.MONOSPACE
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            setPadding(dp(8), 0, 0, 0)
+            setBackgroundColor(Color.TRANSPARENT)
+            isSingleLine = true
+            setSelectAllOnFocus(true)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            imeOptions = EditorInfo.IME_ACTION_GO
+            setPadding(dp(8), dp(7), dp(4), dp(7))
             layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+            setOnEditorActionListener { v, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_DONE) {
+                    val raw = v.text.toString().trim()
+                    val imm = this@MainActivity.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+                    imm.hideSoftInputFromWindow(v.windowToken, 0)
+                    v.clearFocus()
+                    rootLayout.requestFocus()
+                    if (raw.isNotEmpty()) submitAddress(raw)
+                    true
+                } else false
+            }
         })
         val bmIcon = TextView(this).apply {
             text = if (bookmarks.any { it.uri == currentUri }) "★" else "☆"
@@ -496,6 +516,7 @@ class MainActivity : Activity() {
             RenderMode.FOLIO -> renderFolioInto(currentRaw, col, p)
         }
         panelHost.addView(sv)
+        rootLayout.requestFocus()
     }
 
     private fun renderGemtextInto(raw: String, container: LinearLayout, p: Palette): String {
@@ -913,23 +934,31 @@ class MainActivity : Activity() {
         return doc.meta["title"] ?: firstH1.ifEmpty { currentUri.substringAfterLast('/') }
     }
 
-    private fun makeLinkCard(sigil: String, label: String, sub: String, isForm: Boolean, p: Palette, onTap: () -> Unit): View {
-        val card = LinearLayout(this).apply {
+    // Flat, borderless link row using only the => / =? / ↗ denoter
+    private fun makeLinkCard(
+        sigil: String,
+        label: String,
+        sub: String,
+        isForm: Boolean,
+        p: Palette,
+        onTap: () -> Unit
+    ): View {
+        val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.TOP
-            setPadding(dp(14), dp(11), dp(14), dp(11))
-            background = box(if (isForm) p.accentSoft else p.surface, if (isForm) p.accent else p.border, 12, 2)
+            setPadding(dp(2), dp(6), dp(2), dp(6))
             layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
-                topMargin = dp(4); bottomMargin = dp(6)
+                topMargin = dp(1)
+                bottomMargin = dp(2)
             }
             setOnClickListener { onTap() }
         }
-        card.addView(TextView(this).apply {
+        row.addView(TextView(this).apply {
             text = sigil
             setTextColor(p.accent)
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            setPadding(0, dp(1), dp(10), 0)
+            setPadding(0, dp(2), dp(8), 0)
         })
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -937,22 +966,23 @@ class MainActivity : Activity() {
         }
         col.addView(TextView(this).apply {
             text = label
-            setTextColor(p.text)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            typeface = Typeface.SANS_SERIF
+            setTextColor(if (isForm) p.accent else p.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, prefs.sizeSp.toFloat())
+            typeface = bodyTypeface()
+            setLineSpacing(0f, 1.2f)
         })
         if (sub.isNotEmpty()) {
             col.addView(TextView(this).apply {
                 text = sub
                 setTextColor(p.muted)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 typeface = Typeface.MONOSPACE
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
             })
         }
-        card.addView(col)
-        return card
+        row.addView(col)
+        return row
     }
 
     private fun makeMediaCard(uri: String, alt: String, p: Palette): View {
@@ -1211,6 +1241,7 @@ class MainActivity : Activity() {
             col.addView(card)
         }
         panelHost.addView(sv)
+        rootLayout.requestFocus()
     }
 
     /* ---------- 4. SAVED / BOOKMARKS SCREEN ---------- */
@@ -1270,11 +1301,11 @@ class MainActivity : Activity() {
         panelHost.addView(sv)
     }
 
-    /* ---------- 5. ADDRESS / GEMINI / MIRROR SCREEN ---------- */
+    /* ---------- 5. ADDRESS / INFO / MIRROR SCREEN ---------- */
 
     private fun renderAddressScreen(p: Palette) {
         topBar.addView(headerBackButton(p) { openScreen(Screen.READER) })
-        topBar.addView(topTitle("Go to Gemini or Folio", p))
+        topBar.addView(topTitle("Address Info & Mirrors", p))
         val (sv, col) = scrollablePanel(p)
 
         col.addView(fieldLabel("gemini://, https:// mirror, or folio:// domain", p))
@@ -1297,14 +1328,8 @@ class MainActivity : Activity() {
         btnRow.addView(actionBtn("Go", p, primary = true) {
             val raw = urlIn.text.toString().trim()
             val pin = keyIn.text.toString().trim()
-            when {
-                raw.isEmpty() -> toast("Enter a gemini://, https://, or folio:// address")
-                raw.startsWith("gemini://", true) -> navigate(raw)
-                raw.startsWith("https://", true) -> openMirror(raw, pin)
-                raw.startsWith("folio://local", true) -> navigate(raw)
-                raw.startsWith("folio://", true) -> resolveFolioHost(raw)
-                else -> resolveFolioHost("folio://$raw")
-            }
+            if (raw.isEmpty()) toast("Enter a gemini://, https://, or folio:// address")
+            else submitAddress(raw, pin)
         }.apply { layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = dp(8) } })
         btnRow.addView(actionBtn("Local Home", p) { showLocal("/index.folio", null) }
             .apply { layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f) })
@@ -1332,6 +1357,7 @@ class MainActivity : Activity() {
             })
         }
         panelHost.addView(sv)
+        rootLayout.requestFocus()
     }
 
     /* ---------- 6. GEMINI INPUT PROMPT SCREEN (status 10 / 11) ---------- */
@@ -1726,6 +1752,19 @@ class MainActivity : Activity() {
     }
 
     /* ---------- Navigation, Gemini, DNS Bootstrap & Mirrors ---------- */
+
+    private fun submitAddress(raw: String, pinnedKey: String = "") {
+        when {
+            raw.startsWith("gemini://", true) -> navigate(raw)
+            raw.startsWith("https://", true) -> openMirror(raw, pinnedKey)
+            raw.startsWith("folio://local", true) -> navigate(raw)
+            raw.startsWith("folio://", true) -> resolveFolioHost(raw)
+            raw.startsWith("/") -> showLocal(raw, null)
+            raw.endsWith(".folio", true) || raw.endsWith(".form", true) -> showLocal(raw, null)
+            raw.contains(".") && !raw.contains(" ") -> resolveFolioHost("folio://$raw")
+            else -> showLocal(raw, null)
+        }
+    }
 
     private fun navigate(target: String, pushHistory: Boolean = true) {
         val t = target.trim()
