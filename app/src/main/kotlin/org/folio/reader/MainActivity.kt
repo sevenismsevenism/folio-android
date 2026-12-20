@@ -1,11 +1,11 @@
 package org.folio.reader
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
@@ -13,9 +13,12 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.text.Editable
 import android.text.InputType
 import android.text.SpannableStringBuilder
 import android.text.Spanned
+import android.text.TextUtils
+import android.text.TextWatcher
 import android.text.method.LinkMovementMethod
 import android.text.style.ClickableSpan
 import android.text.style.ForegroundColorSpan
@@ -28,7 +31,7 @@ import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowInsets
-import android.widget.Button
+import android.view.WindowInsetsController
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.HorizontalScrollView
@@ -40,24 +43,27 @@ import android.widget.TableLayout
 import android.widget.TableRow
 import android.widget.TextView
 import android.widget.Toast
-import kotlin.concurrent.thread
+import org.json.JSONObject
+import java.net.URLEncoder
+import java.nio.charset.Charset
 import java.util.Locale
+import kotlin.concurrent.thread
+
+private enum class Screen {
+    READER, EDIT, PAGES, SAVED, ADDRESS, MENU, PUBLISH, KEY, COMPOSER, GEMINI_INPUT
+}
+
+private enum class SourceKind { LOCAL, MIRROR, GEMINI }
+private enum class RenderMode { FOLIO, GEMINI, PLAIN, IMAGE }
 
 private data class Palette(
-    val bg: Int,
-    val surface: Int,
-    val surface2: Int,
-    val text: Int,
-    val muted: Int,
-    val accent: Int,
-    val border: Int,
-    val ok: Int,
-    val warn: Int,
-    val bad: Int
+    val bg: Int, val surface: Int, val surface2: Int, val text: Int,
+    val muted: Int, val accent: Int, val accentSoft: Int, val border: Int,
+    val ok: Int, val warn: Int, val bad: Int, val lightBars: Boolean
 )
 
 private data class HistEntry(
-    val isMirror: Boolean,
+    val kind: SourceKind,
     val uri: String,
     val mirrorState: MirrorState?
 )
@@ -72,6 +78,7 @@ private data class MirrorState(
 
 class MainActivity : Activity() {
     private val REQ_IMPORT_FILE = 42
+    private val REQ_FORM_FILE = 43
 
     private lateinit var pages: LinkedHashMap<String, String>
     private lateinit var prefs: Prefs
@@ -79,12 +86,8 @@ class MainActivity : Activity() {
 
     private lateinit var rootLayout: LinearLayout
     private lateinit var topBar: LinearLayout
-    private lateinit var addrPill: LinearLayout
-    private lateinit var badgeView: TextView
-    private lateinit var addrText: TextView
-    private lateinit var bmToggleBtn: TextView
-    private lateinit var scrollView: ScrollView
-    private lateinit var contentLayout: LinearLayout
+    private lateinit var topLine: View
+    private lateinit var panelHost: LinearLayout
     private lateinit var bottomBar: LinearLayout
     private lateinit var backBtn: TextView
     private lateinit var pagesBtn: TextView
@@ -92,13 +95,49 @@ class MainActivity : Activity() {
     private lateinit var bmBtn: TextView
     private lateinit var menuBtn: TextView
 
+    private var readerScroll: ScrollView? = null
+    private var readerBmIcon: TextView? = null
+    private var publishStatusView: TextView? = null
+    private val anchorViews = mutableMapOf<String, View>()
+
+    private var screen: Screen = Screen.READER
+    private var sourceKind: SourceKind = SourceKind.LOCAL
+    private var renderMode: RenderMode = RenderMode.FOLIO
     private var currentUri = "folio://local/index.folio"
     private var currentRaw = ""
+    private var currentBitmap: Bitmap? = null
     private var currentTitle = "Folio"
-    private var isMirror = false
+    private var currentBadge = "Local"
+    private var currentBadgeKind = ""
     private var mirror: MirrorState? = null
     private val history = ArrayDeque<HistEntry>()
-    private val anchorViews = mutableMapOf<String, View>()
+
+    // Inline editor state
+    private var editingPath = "/index.folio"
+    private var editDraft = ""
+    private var editPreviewMode = false
+    private var confirmDeletePending = false
+    private var confirmResetPending = false
+
+    // Composer / text/folio-form state
+    private var composerUri = "/guestbook.form"
+    private var composerLabel = "Submit"
+    private var formPickedFileName = ""
+    private var formPickedFileSize = 0
+
+    // Gemini input (10/11) prompt state
+    private var gemPromptUrl = ""
+    private var gemPromptText = ""
+    private var gemPromptSecret = false
+
+    // Publish status state
+    private var publishStatusText = ""
+    private var publishBusy = false
+    private var publishResultUrl = ""
+    private var publishResultKey = ""
+
+    // Key host-id derivation preview
+    private var keyPreviewHost = "example.org"
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -106,10 +145,8 @@ class MainActivity : Activity() {
         prefs = FolioCore.loadPrefs(this)
         bookmarks = FolioCore.loadBookmarks(this)
 
-        buildChrome()
-        applyThemeToChrome()
+        buildShell()
         showLocal("/index.folio", null)
-
         intent?.data?.toString()?.let { handleDeepLink(it) }
     }
 
@@ -119,10 +156,10 @@ class MainActivity : Activity() {
     }
 
     private fun handleDeepLink(uri: String) {
-        if (uri.startsWith("folio://local")) {
-            navigate(uri)
-        } else if (uri.startsWith("folio://")) {
-            toast("Live TCP folio:// arrives in v0.2 — use an HTTPS mirror for now")
+        when {
+            uri.startsWith("gemini://", true) -> navigate(uri)
+            uri.startsWith("folio://local", true) -> navigate(uri)
+            uri.startsWith("folio://", true) -> resolveFolioHost(uri)
         }
     }
 
@@ -130,32 +167,28 @@ class MainActivity : Activity() {
 
     private fun palette(): Palette = when (prefs.theme) {
         "light" -> Palette(
-            bg = Color.parseColor("#FAFAFA"), surface = Color.parseColor("#F1F2F4"),
-            surface2 = Color.parseColor("#E6E8EC"), text = Color.parseColor("#1C1F24"),
-            muted = Color.parseColor("#606773"), accent = Color.parseColor("#2457A6"),
-            border = Color.parseColor("#DDE0E6"), ok = Color.parseColor("#1F6B3A"),
-            warn = Color.parseColor("#965B00"), bad = Color.parseColor("#B02626")
+            Color.parseColor("#FAFAFA"), Color.parseColor("#F1F2F4"), Color.parseColor("#E6E8EC"),
+            Color.parseColor("#1C1F24"), Color.parseColor("#606773"), Color.parseColor("#2457A6"),
+            Color.argb(26, 36, 87, 166), Color.parseColor("#DDE0E6"), Color.parseColor("#1F6B3A"),
+            Color.parseColor("#965B00"), Color.parseColor("#B02626"), true
         )
         "dark" -> Palette(
-            bg = Color.parseColor("#17181B"), surface = Color.parseColor("#212328"),
-            surface2 = Color.parseColor("#2B2E35"), text = Color.parseColor("#E6E4DE"),
-            muted = Color.parseColor("#9899A2"), accent = Color.parseColor("#9BB8F5"),
-            border = Color.parseColor("#31343C"), ok = Color.parseColor("#79C993"),
-            warn = Color.parseColor("#E6B467"), bad = Color.parseColor("#EB7F7F")
+            Color.parseColor("#17181B"), Color.parseColor("#212328"), Color.parseColor("#2B2E35"),
+            Color.parseColor("#E6E4DE"), Color.parseColor("#9899A2"), Color.parseColor("#9BB8F5"),
+            Color.argb(34, 155, 184, 245), Color.parseColor("#31343C"), Color.parseColor("#79C993"),
+            Color.parseColor("#E6B467"), Color.parseColor("#EB7F7F"), false
         )
         "amoled" -> Palette(
-            bg = Color.parseColor("#000000"), surface = Color.parseColor("#0E0E10"),
-            surface2 = Color.parseColor("#18181B"), text = Color.parseColor("#E8E6E0"),
-            muted = Color.parseColor("#8C8D94"), accent = Color.parseColor("#9EC0FF"),
-            border = Color.parseColor("#242429"), ok = Color.parseColor("#76CC91"),
-            warn = Color.parseColor("#E8B86B"), bad = Color.parseColor("#ED8282")
+            Color.parseColor("#000000"), Color.parseColor("#0E0E10"), Color.parseColor("#18181B"),
+            Color.parseColor("#E8E6E0"), Color.parseColor("#8C8D94"), Color.parseColor("#9EC0FF"),
+            Color.argb(36, 158, 192, 255), Color.parseColor("#242429"), Color.parseColor("#76CC91"),
+            Color.parseColor("#E8B86B"), Color.parseColor("#ED8282"), false
         )
         else -> Palette(
-            bg = Color.parseColor("#F6F1E7"), surface = Color.parseColor("#EFE8DA"),
-            surface2 = Color.parseColor("#E6DCC8"), text = Color.parseColor("#2A241D"),
-            muted = Color.parseColor("#6F6354"), accent = Color.parseColor("#7A4B2A"),
-            border = Color.parseColor("#D8CCB5"), ok = Color.parseColor("#2E6B3F"),
-            warn = Color.parseColor("#9A5A14"), bad = Color.parseColor("#9C2B2B")
+            Color.parseColor("#F6F1E7"), Color.parseColor("#EFE8DA"), Color.parseColor("#E6DCC8"),
+            Color.parseColor("#2A241D"), Color.parseColor("#6F6354"), Color.parseColor("#7A4B2A"),
+            Color.argb(28, 122, 75, 42), Color.parseColor("#D8CCB5"), Color.parseColor("#2E6B3F"),
+            Color.parseColor("#9A5A14"), Color.parseColor("#9C2B2B"), true
         )
     }
 
@@ -165,21 +198,26 @@ class MainActivity : Activity() {
         else -> Typeface.SERIF
     }
 
-    private fun roundedBox(fill: Int, stroke: Int, radiusDp: Int, strokePx: Int = 2): GradientDrawable {
-        return GradientDrawable().apply {
+    private fun box(fill: Int, stroke: Int, radiusDp: Int, strokePx: Int = 2): GradientDrawable =
+        GradientDrawable().apply {
             setColor(fill)
             cornerRadius = dp(radiusDp).toFloat()
-            setStroke(strokePx, stroke)
+            if (strokePx > 0) setStroke(strokePx, stroke)
+        }
+
+    private fun divider(p: Palette, vMarginDp: Int = 12): View = View(this).apply {
+        setBackgroundColor(p.border)
+        layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, dp(1).coerceAtLeast(1)).apply {
+            topMargin = dp(vMarginDp)
+            bottomMargin = dp(vMarginDp)
         }
     }
 
-    private fun buildChrome() {
+    private fun buildShell() {
         rootLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT)
         }
-
-        // Edge-to-edge safe insets (critical for Android 15/16)
         rootLayout.setOnApplyWindowInsetsListener { v, insets ->
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 val bar = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime())
@@ -193,131 +231,409 @@ class MainActivity : Activity() {
             }
             insets
         }
-
-        // Top address bar
         topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(10), dp(7), dp(10), dp(7))
         }
-        addrPill = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), dp(6), dp(12), dp(6))
-            layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
-            setOnClickListener { showAddressDialog() }
-        }
-        badgeView = TextView(this).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-            setPadding(dp(7), dp(2), dp(7), dp(2))
-        }
-        addrText = TextView(this).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            typeface = Typeface.MONOSPACE
-            maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
-            setPadding(dp(8), 0, 0, 0)
-            layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
-        }
-        addrPill.addView(badgeView)
-        addrPill.addView(addrText)
-
-        bmToggleBtn = TextView(this).apply {
-            text = "☆"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
-            gravity = Gravity.CENTER
-            setPadding(dp(12), dp(4), dp(8), dp(4))
-            setOnClickListener { toggleBookmark() }
-        }
-        topBar.addView(addrPill)
-        topBar.addView(bmToggleBtn)
-
-        // Reader canvas
-        scrollView = ScrollView(this).apply {
+        topLine = View(this).apply { layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, 1) }
+        panelHost = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f)
         }
-        contentLayout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(18), dp(20), dp(36))
-        }
-        scrollView.addView(contentLayout)
-
-        // Bottom toolbar
         bottomBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(4), dp(6), dp(4), dp(6))
+            setPadding(dp(4), dp(5), dp(4), dp(5))
         }
-        fun navButton(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
+        fun navTab(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
             text = label
             gravity = Gravity.CENTER
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-            setPadding(dp(2), dp(10), dp(2), dp(10))
+            setPadding(dp(2), dp(8), dp(2), dp(8))
             layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
             setOnClickListener { onClick() }
         }
-        backBtn = navButton("←\nBack") { goBack() }
-        pagesBtn = navButton("▤\nPages") { showPagesDialog() }
-        editBtn = navButton("✎\nEdit") { showEditorDialog() }
-        bmBtn = navButton("★\nSaved") { showBookmarksDialog() }
-        menuBtn = navButton("Aa\nMenu") { showMenuDialog() }
+        backBtn = navTab("←\nBack") { goBack() }
+        pagesBtn = navTab("▤\nPages") { openScreen(Screen.PAGES) }
+        editBtn = navTab("✎\nEdit") { beginInlineEdit() }
+        bmBtn = navTab("★\nSaved") { openScreen(Screen.SAVED) }
+        menuBtn = navTab("Aa\nMenu") { confirmResetPending = false; openScreen(Screen.MENU) }
         listOf(backBtn, pagesBtn, editBtn, bmBtn, menuBtn).forEach { bottomBar.addView(it) }
 
         rootLayout.addView(topBar)
-        rootLayout.addView(scrollView)
+        rootLayout.addView(topLine)
+        rootLayout.addView(panelHost)
         rootLayout.addView(bottomBar)
         setContentView(rootLayout)
     }
 
-    private fun applyThemeToChrome() {
+    @Suppress("DEPRECATION")
+    private fun applyPalette() {
         val p = palette()
         rootLayout.setBackgroundColor(p.bg)
         topBar.setBackgroundColor(p.bg)
+        topLine.setBackgroundColor(p.border)
+        panelHost.setBackgroundColor(p.bg)
         bottomBar.setBackgroundColor(p.bg)
-        addrPill.background = roundedBox(p.surface, p.border, 99)
-        addrText.setTextColor(p.text)
-        bmToggleBtn.setTextColor(p.accent)
-        listOf(backBtn, pagesBtn, editBtn, bmBtn, menuBtn).forEach { it.setTextColor(p.text) }
         window.statusBarColor = p.bg
         window.navigationBarColor = p.bg
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val darkText = prefs.theme == "light" || prefs.theme == "sepia"
-            val flag = if (darkText) android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS else 0
-            window.insetsController?.setSystemBarsAppearance(flag, android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS)
+            val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            window.insetsController?.setSystemBarsAppearance(if (p.lightBars) mask else 0, mask)
         }
+        bottomBar.visibility = if (screen == Screen.EDIT) View.GONE else View.VISIBLE
+        backBtn.setTextColor(p.text)
+        pagesBtn.setTextColor(if (screen == Screen.PAGES) p.accent else p.text)
+        editBtn.setTextColor(if (screen == Screen.EDIT) p.accent else p.text)
+        bmBtn.setTextColor(if (screen == Screen.SAVED) p.accent else p.text)
+        menuBtn.setTextColor(if (screen in setOf(Screen.MENU, Screen.PUBLISH, Screen.KEY)) p.accent else p.text)
+
+        backBtn.alpha = if (history.isEmpty() && screen == Screen.READER) 0.35f else 1f
+        backBtn.isEnabled = history.isNotEmpty() || screen != Screen.READER
+        editBtn.alpha = if (sourceKind != SourceKind.LOCAL) 0.35f else 1f
+        editBtn.isEnabled = sourceKind == SourceKind.LOCAL
     }
 
-    private fun updateChrome(label: String, kind: String = "") {
+    private fun openScreen(next: Screen) {
+        screen = next
+        renderCurrentScreen()
+    }
+
+    private fun renderCurrentScreen() {
+        applyPalette()
+        topBar.removeAllViews()
+        panelHost.removeAllViews()
+        readerBmIcon = null
+        publishStatusView = null
         val p = palette()
-        addrText.text = currentUri
-        badgeView.text = label
-        val fg = when (kind) {
-            "ok" -> p.ok
-            "warn" -> p.warn
-            "bad" -> p.bad
-            else -> p.muted
+        when (screen) {
+            Screen.READER -> renderReaderScreen(p)
+            Screen.EDIT -> renderEditScreen(p)
+            Screen.PAGES -> renderPagesScreen(p)
+            Screen.SAVED -> renderSavedScreen(p)
+            Screen.ADDRESS -> renderAddressScreen(p)
+            Screen.MENU -> renderMenuScreen(p)
+            Screen.PUBLISH -> renderPublishScreen(p)
+            Screen.KEY -> renderKeyScreen(p)
+            Screen.COMPOSER -> renderComposerScreen(p)
+            Screen.GEMINI_INPUT -> renderGeminiInputScreen(p)
         }
-        badgeView.setTextColor(fg)
-        badgeView.background = roundedBox(p.bg, fg, 99, 1)
-        backBtn.alpha = if (history.isEmpty()) 0.35f else 1f
-        backBtn.isEnabled = history.isNotEmpty()
-        editBtn.alpha = if (isMirror) 0.35f else 1f
-        editBtn.isEnabled = !isMirror
-        bmToggleBtn.text = if (bookmarks.any { it.uri == currentUri }) "★" else "☆"
     }
 
-    /* ---------- Inline Spannable parser (non-recursive, zero HTML) ---------- */
+    /* ---------- Shared widgets ---------- */
+
+    private fun headerBackButton(p: Palette, onTap: () -> Unit): TextView = TextView(this).apply {
+        text = "←"
+        setTextColor(p.text)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+        setPadding(dp(8), dp(4), dp(14), dp(4))
+        setOnClickListener { onTap() }
+    }
+
+    private fun topTitle(title: String, p: Palette): TextView = TextView(this).apply {
+        text = title
+        setTextColor(p.text)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
+        layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+    }
+
+    private fun pillAction(label: String, p: Palette, primary: Boolean = false, onTap: () -> Unit): TextView = TextView(this).apply {
+        text = label
+        setTextColor(if (primary) p.bg else p.text)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        setPadding(dp(13), dp(6), dp(13), dp(6))
+        background = box(if (primary) p.accent else p.surface, if (primary) p.accent else p.border, 99, 1)
+        layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = dp(6) }
+        setOnClickListener { onTap() }
+    }
+
+    private fun fieldLabel(label: String, p: Palette): TextView = TextView(this).apply {
+        text = label.uppercase(Locale.ROOT)
+        setTextColor(p.muted)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+            topMargin = dp(12)
+            bottomMargin = dp(4)
+        }
+    }
+
+    private fun styledInput(
+        hintText: String,
+        value: String,
+        p: Palette,
+        inputTypeFlags: Int = InputType.TYPE_CLASS_TEXT
+    ): EditText = EditText(this).apply {
+        hint = hintText
+        setHintTextColor(p.muted)
+        setText(value)
+        setTextColor(p.text)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
+        typeface = Typeface.SANS_SERIF
+        inputType = inputTypeFlags
+        setPadding(dp(13), dp(10), dp(13), dp(10))
+        background = box(p.surface, p.border, 10, 2)
+        layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+    }
+
+    private fun actionBtn(
+        label: String,
+        p: Palette,
+        primary: Boolean = false,
+        danger: Boolean = false,
+        onTap: () -> Unit
+    ): TextView = TextView(this).apply {
+        text = label
+        gravity = Gravity.CENTER
+        val fg = when {
+            primary -> p.bg
+            danger -> p.bad
+            else -> p.text
+        }
+        val bgCol = if (primary) p.accent else p.surface
+        val strokeCol = when {
+            primary -> p.accent
+            danger -> p.bad
+            else -> p.border
+        }
+        setTextColor(fg)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        setPadding(dp(14), dp(11), dp(14), dp(11))
+        background = box(bgCol, strokeCol, 10, 2)
+        setOnClickListener { onTap() }
+    }
+
+    private fun scrollablePanel(p: Palette): Pair<ScrollView, LinearLayout> {
+        val sv = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f)
+            setBackgroundColor(p.bg)
+        }
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(16), dp(18), dp(30))
+        }
+        sv.addView(col)
+        return sv to col
+    }
+
+    /* ---------- 1. READER SCREEN ---------- */
+
+    private fun renderReaderScreen(p: Palette) {
+        val badgeColor = when (currentBadgeKind) {
+            "ok" -> p.ok; "warn" -> p.warn; "bad" -> p.bad; else -> p.muted
+        }
+        val addrPill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(6), dp(12), dp(6))
+            background = box(p.surface, p.border, 99, 2)
+            layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+            setOnClickListener { openScreen(Screen.ADDRESS) }
+        }
+        addrPill.addView(TextView(this).apply {
+            text = currentBadge
+            setTextColor(badgeColor)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            setPadding(dp(7), dp(2), dp(7), dp(2))
+            background = box(p.bg, badgeColor, 99, 1)
+        })
+        addrPill.addView(TextView(this).apply {
+            text = currentUri
+            setTextColor(p.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = Typeface.MONOSPACE
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(8), 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+        })
+        val bmIcon = TextView(this).apply {
+            text = if (bookmarks.any { it.uri == currentUri }) "★" else "☆"
+            setTextColor(p.accent)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
+            setPadding(dp(12), dp(4), dp(6), dp(4))
+            setOnClickListener { toggleBookmark() }
+        }
+        readerBmIcon = bmIcon
+        topBar.addView(addrPill)
+        topBar.addView(bmIcon)
+
+        val (sv, col) = scrollablePanel(p)
+        readerScroll = sv
+        currentTitle = when (renderMode) {
+            RenderMode.IMAGE -> {
+                currentBitmap?.let { bmp ->
+                    col.addView(ImageView(this).apply {
+                        setImageBitmap(bmp)
+                        adjustViewBounds = true
+                        layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+                    })
+                }
+                currentUri.substringAfterLast('/').ifEmpty { "Image" }
+            }
+            RenderMode.PLAIN -> {
+                val hs = HorizontalScrollView(this)
+                hs.addView(TextView(this).apply {
+                    text = currentRaw
+                    setTextColor(p.text)
+                    typeface = Typeface.MONOSPACE
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                    setLineSpacing(0f, 1.3f)
+                })
+                col.addView(hs)
+                currentUri.substringAfterLast('/').ifEmpty { "Plain Text" }
+            }
+            RenderMode.GEMINI -> renderGemtextInto(currentRaw, col, p)
+            RenderMode.FOLIO -> renderFolioInto(currentRaw, col, p)
+        }
+        panelHost.addView(sv)
+    }
+
+    private fun renderGemtextInto(raw: String, container: LinearLayout, p: Palette): String {
+        val tf = bodyTypeface()
+        val sz = prefs.sizeSp.toFloat()
+        container.removeAllViews()
+        anchorViews.clear()
+        val seen = mutableMapOf<String, Int>()
+        var firstH1 = ""
+        val lines = raw.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        var i = 0
+        while (i < lines.size) {
+            val l = lines[i]
+            when {
+                l.startsWith(FolioCore.FENCE) -> {
+                    val cap = l.substring(3).trim()
+                    val buf = mutableListOf<String>()
+                    i++
+                    while (i < lines.size && !lines[i].startsWith(FolioCore.FENCE)) {
+                        buf.add(lines[i]); i++
+                    }
+                    if (i < lines.size) i++
+                    container.addView(makePreBlock(cap, buf.joinToString("\n"), p))
+                }
+                l.startsWith("=>") -> {
+                    val rest = l.substring(2).trim()
+                    val m = Regex("^(\\S+)(?:\\s+(.*))?$").matchEntire(rest)
+                    if (m != null) {
+                        val rawLink = m.groupValues[1]
+                        val lbl = m.groupValues[2].ifBlank { rawLink }
+                        val resolved = FolioCore.resolveUri(currentUri, rawLink)
+                        val isExt = resolved.startsWith("http://", true) || resolved.startsWith("https://", true)
+                        container.addView(makeLinkCard(if (isExt) "↗" else "=>", lbl, if (lbl != rawLink) rawLink else "", false, p) {
+                            navigate(resolved)
+                        })
+                    }
+                    i++
+                }
+                l.startsWith("#") -> {
+                    val level = l.takeWhile { it == '#' }.length.coerceAtMost(3)
+                    val txt = l.substring(level).trim()
+                    if (level == 1 && firstH1.isEmpty()) firstH1 = txt
+                    val slug = FolioCore.slugify(txt, seen)
+                    val tv = TextView(this).apply {
+                        text = txt
+                        setTextColor(p.text)
+                        typeface = Typeface.create(tf, Typeface.BOLD)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, when (level) { 1 -> sz * 1.45f; 2 -> sz * 1.2f; else -> sz * 1.07f })
+                        layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                            topMargin = dp(if (container.childCount == 0) 2 else 14)
+                            bottomMargin = dp(6)
+                        }
+                    }
+                    anchorViews[slug] = tv
+                    container.addView(tv)
+                    i++
+                }
+                l.startsWith("* ") -> {
+                    container.addView(TextView(this).apply {
+                        text = "•  ${l.substring(2)}"
+                        setTextColor(p.text)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, sz)
+                        typeface = tf
+                        setLineSpacing(0f, 1.26f)
+                        setPadding(dp(8), dp(1), 0, dp(4))
+                    })
+                    i++
+                }
+                l.startsWith(">") -> {
+                    container.addView(TextView(this).apply {
+                        text = l.removePrefix(">").trimStart()
+                        setTextColor(p.muted)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, sz * 0.96f)
+                        typeface = Typeface.create(tf, Typeface.ITALIC)
+                        setPadding(dp(12), dp(6), dp(10), dp(6))
+                        background = box(p.surface, p.accent, 6, 2)
+                        layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                            topMargin = dp(4); bottomMargin = dp(8)
+                        }
+                    })
+                    i++
+                }
+                l.isBlank() -> {
+                    container.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, dp(8)) })
+                    i++
+                }
+                else -> {
+                    container.addView(TextView(this).apply {
+                        text = l
+                        setTextColor(p.text)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, sz)
+                        typeface = tf
+                        setLineSpacing(0f, 1.28f)
+                        layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(2) }
+                    })
+                    i++
+                }
+            }
+        }
+        return firstH1.ifEmpty { currentUri.substringAfterLast('/').ifEmpty { currentUri } }
+    }
+
+    private fun makePreBlock(cap: String, body: String, p: Palette): LinearLayout {
+        val wrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = box(p.surface, p.border, 10)
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                topMargin = dp(6); bottomMargin = dp(12)
+            }
+        }
+        if (cap.isNotEmpty()) {
+            wrap.addView(TextView(this).apply {
+                text = cap
+                setTextColor(p.muted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                typeface = Typeface.MONOSPACE
+                setBackgroundColor(p.surface2)
+                setPadding(dp(12), dp(5), dp(12), dp(5))
+            })
+        }
+        val hs = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+        hs.addView(TextView(this).apply {
+            text = body
+            setTextColor(p.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = Typeface.MONOSPACE
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        })
+        wrap.addView(hs)
+        return wrap
+    }
 
     private fun buildInlineSpannable(text: String, p: Palette): SpannableStringBuilder {
         val sb = SpannableStringBuilder()
         var i = 0
         while (i < text.length) {
             val ch = text[i]
-            if (ch == '\\' && i + 1 < text.length) {
-                sb.append(text[i + 1]); i += 2; continue
-            }
+            if (ch == '\\' && i + 1 < text.length) { sb.append(text[i + 1]); i += 2; continue }
             if (ch == '`') {
                 val end = text.indexOf('`', i + 1)
                 if (end != -1) {
@@ -371,15 +687,11 @@ class MainActivity : Activity() {
         return sb
     }
 
-    /* ---------- text/folio Native View Renderer ---------- */
-
-    private fun renderDocument(raw: String): String {
-        val p = palette()
+    private fun renderFolioInto(raw: String, container: LinearLayout, p: Palette): String {
         val tf = bodyTypeface()
         val sz = prefs.sizeSp.toFloat()
-        contentLayout.removeAllViews()
+        container.removeAllViews()
         anchorViews.clear()
-
         val doc = FolioCore.parseFrontmatter(raw)
         val seen = mutableMapOf<String, Int>()
         var firstH1 = ""
@@ -387,20 +699,20 @@ class MainActivity : Activity() {
         if (doc.meta.isNotEmpty()) {
             val metaBox = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(dp(12), dp(4), dp(8), dp(4))
-                val lp = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(14) }
-                layoutParams = lp
-                background = GradientDrawable().apply {
-                    setColor(Color.TRANSPARENT)
-                    setStroke(dp(2), p.border)
-                }
+                setPadding(dp(12), dp(6), dp(10), dp(6))
+                background = box(p.surface, p.border, 10, 1)
+                layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(16) }
             }
-            val line1 = listOfNotNull(doc.meta["author"], doc.meta["date"], doc.meta["lang"]?.uppercase(Locale.ROOT)).joinToString(" · ")
-            if (line1.isNotEmpty()) {
+            val top = listOfNotNull(
+                doc.meta["author"],
+                doc.meta["date"],
+                doc.meta["lang"]?.uppercase(Locale.ROOT)
+            ).joinToString(" · ")
+            if (top.isNotEmpty()) {
                 metaBox.addView(TextView(this).apply {
-                    text = line1
+                    text = top
                     setTextColor(p.muted)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                     typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
                 })
             }
@@ -410,9 +722,10 @@ class MainActivity : Activity() {
                     setTextColor(p.muted)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
                     typeface = Typeface.SANS_SERIF
+                    setPadding(0, dp(2), 0, 0)
                 })
             }
-            contentLayout.addView(metaBox)
+            container.addView(metaBox)
         }
 
         val para = mutableListOf<String>()
@@ -427,7 +740,7 @@ class MainActivity : Activity() {
                     if (br && idx < para.lastIndex) append('\n')
                 }
             }
-            val tv = TextView(this).apply {
+            container.addView(TextView(this).apply {
                 text = buildInlineSpannable(joined, p)
                 movementMethod = LinkMovementMethod.getInstance()
                 highlightColor = Color.TRANSPARENT
@@ -436,8 +749,7 @@ class MainActivity : Activity() {
                 typeface = tf
                 setLineSpacing(0f, 1.32f)
                 layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(12) }
-            }
-            contentLayout.addView(tv)
+            })
             para.clear()
         }
 
@@ -447,40 +759,15 @@ class MainActivity : Activity() {
             val l = lines[i]
             when {
                 l.isBlank() -> { flushPara(); i++ }
-                l.startsWith("```") -> {
+                Regex("^-{3,}$").matches(l.trim()) -> { flushPara(); container.addView(divider(p, 14)); i++ }
+                l.startsWith(FolioCore.FENCE) -> {
                     flushPara()
                     val cap = l.substring(3).trim()
                     val buf = mutableListOf<String>()
                     i++
-                    while (i < lines.size && !lines[i].startsWith("```")) { buf.add(lines[i]); i++ }
+                    while (i < lines.size && !lines[i].startsWith(FolioCore.FENCE)) { buf.add(lines[i]); i++ }
                     if (i < lines.size) i++
-                    val wrap = LinearLayout(this).apply {
-                        orientation = LinearLayout.VERTICAL
-                        background = roundedBox(p.surface, p.border, 10)
-                        layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
-                            topMargin = dp(6); bottomMargin = dp(14)
-                        }
-                    }
-                    if (cap.isNotEmpty()) {
-                        wrap.addView(TextView(this).apply {
-                            text = cap
-                            setTextColor(p.muted)
-                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                            typeface = Typeface.MONOSPACE
-                            setBackgroundColor(p.surface2)
-                            setPadding(dp(12), dp(5), dp(12), dp(5))
-                        })
-                    }
-                    val hs = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
-                    hs.addView(TextView(this).apply {
-                        text = buf.joinToString("\n")
-                        setTextColor(p.text)
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                        typeface = Typeface.MONOSPACE
-                        setPadding(dp(12), dp(10), dp(12), dp(10))
-                    })
-                    wrap.addView(hs)
-                    contentLayout.addView(wrap)
+                    container.addView(makePreBlock(cap, buf.joinToString("\n"), p))
                 }
                 Regex("^#{1,3}\\s+").containsMatchIn(l) -> {
                     flushPara()
@@ -491,15 +778,15 @@ class MainActivity : Activity() {
                     val tv = TextView(this).apply {
                         text = txt
                         setTextColor(p.text)
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, when (level) { 1 -> sz * 1.48f; 2 -> sz * 1.22f; else -> sz * 1.07f })
                         typeface = Typeface.create(tf, Typeface.BOLD)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, when (level) { 1 -> sz * 1.48f; 2 -> sz * 1.22f; else -> sz * 1.07f })
                         layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
-                            topMargin = dp(if (contentLayout.childCount == 0) 2 else 14)
+                            topMargin = dp(if (container.childCount == 0) 2 else 14)
                             bottomMargin = dp(8)
                         }
                     }
                     anchorViews[slug] = tv
-                    contentLayout.addView(tv)
+                    container.addView(tv)
                     i++
                 }
                 l.startsWith("=> ") -> {
@@ -508,9 +795,7 @@ class MainActivity : Activity() {
                     if (m != null && FolioCore.isSafeUrl(m.groupValues[1])) {
                         val uri = m.groupValues[1]
                         val lbl = m.groupValues[2].ifBlank { uri }
-                        contentLayout.addView(makeLinkCard("=>", lbl, if (lbl != uri) uri else "", false, p) {
-                            navigate(uri)
-                        })
+                        container.addView(makeLinkCard("=>", lbl, if (lbl != uri) uri else "", false, p) { navigate(uri) })
                     }
                     i++
                 }
@@ -518,10 +803,14 @@ class MainActivity : Activity() {
                     flushPara()
                     val m = Regex("^(\\S+)(?:\\s+(.*))?$").matchEntire(l.substring(3).trim())
                     if (m != null && FolioCore.isSafeUrl(m.groupValues[1])) {
-                        val uri = m.groupValues[1]
-                        val lbl = m.groupValues[2].ifBlank { "Submit to $uri" }
-                        contentLayout.addView(makeLinkCard("=?", lbl, "POST $uri", true, p) {
-                            showComposerDialog(uri, lbl)
+                        val targetU = m.groupValues[1]
+                        val targetL = m.groupValues[2].ifBlank { "Submit to $targetU" }
+                        container.addView(makeLinkCard("=?", targetL, "POST $targetU", true, p) {
+                            composerUri = targetU
+                            composerLabel = targetL
+                            formPickedFileName = ""
+                            formPickedFileSize = 0
+                            openScreen(Screen.COMPOSER)
                         })
                     }
                     i++
@@ -530,28 +819,25 @@ class MainActivity : Activity() {
                     flushPara()
                     val m = Regex("^(\\S+)(?:\\s+(.*))?$").matchEntire(l.substring(3).trim())
                     if (m != null && FolioCore.isSafeUrl(m.groupValues[1])) {
-                        contentLayout.addView(makeMediaCard(m.groupValues[1], m.groupValues[2].ifBlank { "Media" }, p))
+                        container.addView(makeMediaCard(m.groupValues[1], m.groupValues[2].ifBlank { "Media" }, p))
                     }
                     i++
                 }
                 l.startsWith(">") -> {
                     flushPara()
                     val q = mutableListOf<String>()
-                    while (i < lines.size && lines[i].startsWith(">")) {
-                        q.add(lines[i].removePrefix(">").trimStart()); i++
-                    }
-                    val tv = TextView(this).apply {
+                    while (i < lines.size && lines[i].startsWith(">")) { q.add(lines[i].removePrefix(">").trimStart()); i++ }
+                    container.addView(TextView(this).apply {
                         text = buildInlineSpannable(q.joinToString(" "), p)
                         setTextColor(p.muted)
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, sz * 0.96f)
                         typeface = Typeface.create(tf, Typeface.ITALIC)
-                        setPadding(dp(14), dp(4), dp(4), dp(4))
-                        background = roundedBox(p.surface, p.accent, 6, 3)
+                        setPadding(dp(14), dp(8), dp(12), dp(8))
+                        background = box(p.surface, p.accent, 8, 2)
                         layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
                             topMargin = dp(6); bottomMargin = dp(12)
                         }
-                    }
-                    contentLayout.addView(tv)
+                    })
                 }
                 l.startsWith("|") -> {
                     flushPara()
@@ -560,7 +846,7 @@ class MainActivity : Activity() {
                     val split: (String) -> List<String> = { r -> r.trim().trim('|').split("|").map { it.trim() } }
                     val hasSep = rows.size >= 2 && Regex("^\\|?[\\s:-]+(\\|[\\s:-]+)+\\|?$").matches(rows[1].trim())
                     val hs = HorizontalScrollView(this).apply {
-                        background = roundedBox(p.bg, p.border, 10)
+                        background = box(p.bg, p.border, 10)
                         layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
                             topMargin = dp(6); bottomMargin = dp(14)
                         }
@@ -593,7 +879,7 @@ class MainActivity : Activity() {
                         tbl.addView(tr)
                     }
                     hs.addView(tbl)
-                    contentLayout.addView(hs)
+                    container.addView(hs)
                 }
                 Regex("^\\s{0,2}(-\\s+|\\d+\\.\\s+)").containsMatchIn(l) -> {
                     flushPara()
@@ -618,7 +904,7 @@ class MainActivity : Activity() {
                         })
                         i++
                     }
-                    contentLayout.addView(col)
+                    container.addView(col)
                 }
                 else -> { para.add(l); i++ }
             }
@@ -632,7 +918,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.TOP
             setPadding(dp(14), dp(11), dp(14), dp(11))
-            background = roundedBox(p.surface, if (isForm) p.accent else p.border, 12, if (isForm) 3 else 2)
+            background = box(if (isForm) p.accentSoft else p.surface, if (isForm) p.accent else p.border, 12, 2)
             layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
                 topMargin = dp(4); bottomMargin = dp(6)
             }
@@ -662,7 +948,7 @@ class MainActivity : Activity() {
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                 typeface = Typeface.MONOSPACE
                 maxLines = 1
-                ellipsize = android.text.TextUtils.TruncateAt.END
+                ellipsize = TextUtils.TruncateAt.END
             })
         }
         card.addView(col)
@@ -672,7 +958,7 @@ class MainActivity : Activity() {
     private fun makeMediaCard(uri: String, alt: String, p: Palette): View {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundedBox(p.surface, p.border, 12)
+            background = box(p.surface, p.border, 12)
             layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
                 topMargin = dp(8); bottomMargin = dp(12)
             }
@@ -688,8 +974,7 @@ class MainActivity : Activity() {
         header.setOnClickListener {
             if (loadedView != null) {
                 card.removeView(loadedView); loadedView = null
-                header.text = "▣  $alt\nTap to load · $uri"
-                return@setOnClickListener
+                header.text = "▣  $alt\nTap to load · $uri"; return@setOnClickListener
             }
             if (uri == "demo:noise-diagram") {
                 val diag = TextView(this).apply {
@@ -701,36 +986,31 @@ class MainActivity : Activity() {
                     setBackgroundColor(p.bg)
                     setPadding(dp(14), dp(16), dp(14), dp(16))
                 }
-                loadedView = diag
-                card.addView(diag)
-                header.text = "▣  $alt\nTap to hide"
-                return@setOnClickListener
+                loadedView = diag; card.addView(diag)
+                header.text = "▣  $alt\nTap to hide"; return@setOnClickListener
             }
-            val resolved = if (uri.startsWith("http")) uri
-            else if (isMirror && mirror != null) mirror!!.baseUrl.trimEnd('/') + FolioCore.normalizePath(uri)
+            val resolved = if (uri.startsWith("http") || uri.startsWith("gemini://", true)) uri
+            else if (sourceKind == SourceKind.MIRROR && mirror != null) mirror!!.baseUrl.trimEnd('/') + FolioCore.normalizePath(uri)
             else uri
             header.text = "▣  Loading $uri..."
             thread {
                 try {
-                    val bytes = FolioCore.httpGetBytes(resolved)
-                    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                        ?: throw IllegalStateException("Not a supported image")
+                    val bytes = if (resolved.startsWith("gemini://", true)) {
+                        val r = FolioCore.GeminiClient.fetch(resolved)
+                        if (r.status != 20) throw IllegalStateException("Gemini ${r.status}: ${r.meta}")
+                        r.body
+                    } else FolioCore.httpGetBytes(resolved)
+                    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: throw IllegalStateException("Unsupported image")
                     runOnUiThread {
                         val iv = ImageView(this).apply {
-                            setImageBitmap(bmp)
-                            adjustViewBounds = true
-                            setBackgroundColor(p.bg)
-                            setPadding(dp(8), dp(8), dp(8), dp(8))
+                            setImageBitmap(bmp); adjustViewBounds = true
+                            setBackgroundColor(p.bg); setPadding(dp(8), dp(8), dp(8), dp(8))
                             contentDescription = alt
                         }
-                        loadedView = iv
-                        card.addView(iv)
-                        header.text = "▣  $alt\nTap to hide"
+                        loadedView = iv; card.addView(iv); header.text = "▣  $alt\nTap to hide"
                     }
                 } catch (e: Exception) {
-                    runOnUiThread {
-                        header.text = "▣  Could not load ($uri): ${e.message}"
-                    }
+                    runOnUiThread { header.text = "▣  Could not load ($uri): ${e.message}" }
                 }
             }
         }
@@ -738,91 +1018,907 @@ class MainActivity : Activity() {
         return card
     }
 
-    /* ---------- Navigation ---------- */
+    /* ---------- 2. INLINE EDITOR ---------- */
+
+    private fun beginInlineEdit(pathOverride: String? = null) {
+        if (sourceKind != SourceKind.LOCAL && pathOverride == null) {
+            toast("Remote pages are read-only"); return
+        }
+        editingPath = FolioCore.normalizePath(pathOverride ?: currentUri.removePrefix("folio://local"))
+        editDraft = pages[editingPath] ?: ""
+        editPreviewMode = false
+        confirmDeletePending = false
+        openScreen(Screen.EDIT)
+    }
+
+    private fun renderEditScreen(p: Palette) {
+        topBar.addView(headerBackButton(p) { confirmDeletePending = false; openScreen(Screen.READER) })
+        topBar.addView(topTitle(editingPath, p))
+        topBar.addView(pillAction(if (editPreviewMode) "Write" else "Preview", p) {
+            editPreviewMode = !editPreviewMode; renderCurrentScreen()
+        })
+        topBar.addView(pillAction("Save", p, primary = true) {
+            pages[editingPath] = editDraft
+            FolioCore.savePages(this, pages)
+            sourceKind = SourceKind.LOCAL; mirror = null; renderMode = RenderMode.FOLIO
+            currentUri = "folio://local$editingPath"; currentRaw = editDraft
+            currentBadge = "Local"; currentBadgeKind = ""
+            openScreen(Screen.READER)
+            toast("Saved $editingPath")
+        })
+
+        if (editPreviewMode) {
+            val (sv, col) = scrollablePanel(p)
+            renderFolioInto(editDraft, col, p)
+            panelHost.addView(sv)
+            return
+        }
+
+        val edScroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f)
+            setBackgroundColor(p.bg)
+            isFillViewport = true
+        }
+        val edWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(14), dp(18), dp(16))
+        }
+        val ed = EditText(this).apply {
+            setText(editDraft)
+            setTextColor(p.text)
+            setHintTextColor(p.muted)
+            hint = "Write text/folio..."
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            typeface = Typeface.MONOSPACE
+            setLineSpacing(0f, 1.35f)
+            gravity = Gravity.TOP or Gravity.START
+            setBackgroundColor(Color.TRANSPARENT)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f)
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun afterTextChanged(s: Editable?) { editDraft = s?.toString() ?: "" }
+            })
+        }
+        edWrap.addView(ed)
+        if (editingPath != "/index.folio") {
+            edWrap.addView(divider(p, 10))
+            edWrap.addView(actionBtn(
+                if (confirmDeletePending) "Tap again to permanently delete" else "Delete this page",
+                p, danger = true
+            ) {
+                if (!confirmDeletePending) {
+                    confirmDeletePending = true; renderCurrentScreen()
+                } else {
+                    pages.remove(editingPath)
+                    FolioCore.savePages(this, pages)
+                    confirmDeletePending = false
+                    showLocal("/index.folio", null)
+                    toast("Deleted $editingPath")
+                }
+            })
+        }
+        edScroll.addView(edWrap)
+        panelHost.addView(edScroll)
+        panelHost.addView(View(this).apply {
+            setBackgroundColor(p.border)
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, 1)
+        })
+        val chipScroll = HorizontalScrollView(this).apply {
+            setBackgroundColor(p.surface)
+            isHorizontalScrollBarEnabled = false
+        }
+        val chipRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(8), dp(7), dp(8), dp(7))
+        }
+        val f = FolioCore.FENCE
+        listOf(
+            "# " to "# ",
+            "## " to "## ",
+            "=> " to "=> /path Label",
+            "=! " to "=! /img.webp Alt text",
+            "=? " to "=? /guestbook.form Label",
+            "| " to "| A | B |\n|---|---|\n| 1 | 2 |",
+            "code" to "${f}caption\ncode\n${f}",
+            "*em*" to "*text*",
+            "**b**" to "**text**",
+            "`c`" to "`code`",
+            "---" to "\n---\n"
+        ).forEach { (lbl, ins) ->
+            chipRow.addView(TextView(this).apply {
+                text = lbl
+                setTextColor(p.text)
+                typeface = Typeface.MONOSPACE
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setPadding(dp(11), dp(7), dp(11), dp(7))
+                background = box(p.bg, p.border, 8, 1)
+                layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { rightMargin = dp(6) }
+                setOnClickListener { ed.text.insert(ed.selectionStart.coerceAtLeast(0), ins) }
+            })
+        }
+        chipScroll.addView(chipRow)
+        panelHost.addView(chipScroll)
+    }
+
+    /* ---------- 3. PAGES SCREEN ---------- */
+
+    private fun renderPagesScreen(p: Palette) {
+        topBar.addView(headerBackButton(p) { openScreen(Screen.READER) })
+        topBar.addView(topTitle("Local Capsule Pages", p))
+        topBar.addView(pillAction("Import", p) { launchFilePicker(REQ_IMPORT_FILE) })
+
+        val (sv, col) = scrollablePanel(p)
+        val newRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(12) }
+        }
+        val pathIn = styledInput("/notes/new.folio", "", p).apply {
+            layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+        }
+        newRow.addView(pathIn)
+        newRow.addView(actionBtn("+ New", p, primary = true) {
+            val raw = pathIn.text.toString().trim()
+            if (raw.isEmpty()) { toast("Enter a path like /notes/hello.folio"); return@actionBtn }
+            var path = FolioCore.normalizePath(raw)
+            if (!path.contains('.')) path += ".folio"
+            if (!pages.containsKey(path)) {
+                val title = path.substringAfterLast('/').removeSuffix(".folio").replace(Regex("[-_]"), " ")
+                pages[path] = "---\ntitle: $title\ndate: ${FolioCore.todayIso()}\nlang: en\n---\n\n# $title\n\nStart writing here...\n\n=> /index.folio Back to Home\n"
+                FolioCore.savePages(this, pages)
+            }
+            beginInlineEdit(path)
+        }.apply { layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = dp(8) } })
+        col.addView(newRow)
+
+        for (path in pages.keys.sorted()) {
+            val title = FolioCore.parseFrontmatter(pages[path] ?: "").meta["title"] ?: path
+            val active = sourceKind == SourceKind.LOCAL && currentUri == "folio://local$path"
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(14), dp(11), dp(10), dp(11))
+                background = box(p.surface, if (active) p.accent else p.border, 12, 2)
+                layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(8) }
+            }
+            val textCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+                setOnClickListener { showLocal(path, null) }
+            }
+            textCol.addView(TextView(this).apply {
+                text = title
+                setTextColor(p.text)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            })
+            textCol.addView(TextView(this).apply {
+                text = path
+                setTextColor(p.muted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                typeface = Typeface.MONOSPACE
+            })
+            card.addView(textCol)
+            card.addView(TextView(this).apply {
+                text = "✎"
+                setTextColor(p.accent)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+                setPadding(dp(12), dp(6), dp(8), dp(6))
+                setOnClickListener { beginInlineEdit(path) }
+            })
+            col.addView(card)
+        }
+        panelHost.addView(sv)
+    }
+
+    /* ---------- 4. SAVED / BOOKMARKS SCREEN ---------- */
+
+    private fun renderSavedScreen(p: Palette) {
+        topBar.addView(headerBackButton(p) { openScreen(Screen.READER) })
+        topBar.addView(topTitle("Saved Bookmarks", p))
+        val (sv, col) = scrollablePanel(p)
+        if (bookmarks.isEmpty()) {
+            col.addView(TextView(this).apply {
+                text = "No bookmarks yet. Tap ☆ while reading any page."
+                setTextColor(p.muted); setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f); setPadding(0, dp(24), 0, 0)
+            })
+        } else {
+            bookmarks.forEachIndexed { idx, bm ->
+                val card = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(14), dp(11), dp(10), dp(11))
+                    background = box(p.surface, p.border, 12, 2)
+                    layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(8) }
+                }
+                val textCol = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+                    setOnClickListener { navigate(bm.uri) }
+                }
+                textCol.addView(TextView(this).apply {
+                    text = bm.title
+                    setTextColor(p.text)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                    typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                })
+                textCol.addView(TextView(this).apply {
+                    text = bm.uri
+                    setTextColor(p.muted)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    typeface = Typeface.MONOSPACE
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+                card.addView(textCol)
+                card.addView(TextView(this).apply {
+                    text = "×"
+                    setTextColor(p.muted)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+                    setPadding(dp(12), dp(4), dp(8), dp(4))
+                    setOnClickListener {
+                        bookmarks.removeAt(idx)
+                        FolioCore.saveBookmarks(this, bookmarks)
+                        renderCurrentScreen()
+                    }
+                })
+                col.addView(card)
+            }
+        }
+        panelHost.addView(sv)
+    }
+
+    /* ---------- 5. ADDRESS / GEMINI / MIRROR SCREEN ---------- */
+
+    private fun renderAddressScreen(p: Palette) {
+        topBar.addView(headerBackButton(p) { openScreen(Screen.READER) })
+        topBar.addView(topTitle("Go to Gemini or Folio", p))
+        val (sv, col) = scrollablePanel(p)
+
+        col.addView(fieldLabel("gemini://, https:// mirror, or folio:// domain", p))
+        val urlIn = styledInput(
+            "gemini://geminiprotocol.net/",
+            if (sourceKind == SourceKind.LOCAL) "" else currentUri,
+            p,
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+        )
+        col.addView(urlIn)
+
+        col.addView(fieldLabel("Optional pinned key (for HTTPS mirrors)", p))
+        val keyIn = styledInput("Leave blank for first-use check", mirror?.pinnedKey ?: "", p)
+        col.addView(keyIn)
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(14) }
+        }
+        btnRow.addView(actionBtn("Go", p, primary = true) {
+            val raw = urlIn.text.toString().trim()
+            val pin = keyIn.text.toString().trim()
+            when {
+                raw.isEmpty() -> toast("Enter a gemini://, https://, or folio:// address")
+                raw.startsWith("gemini://", true) -> navigate(raw)
+                raw.startsWith("https://", true) -> openMirror(raw, pin)
+                raw.startsWith("folio://local", true) -> navigate(raw)
+                raw.startsWith("folio://", true) -> resolveFolioHost(raw)
+                else -> resolveFolioHost("folio://$raw")
+            }
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = dp(8) } })
+        btnRow.addView(actionBtn("Local Home", p) { showLocal("/index.folio", null) }
+            .apply { layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f) })
+        col.addView(btnRow)
+
+        col.addView(divider(p, 16))
+        col.addView(fieldLabel("Explore Live Geminispace", p))
+        listOf(
+            "gemini://geminiprotocol.net/" to "Project Gemini Home & Spec",
+            "gemini://warmedal.se/~antenna/" to "Antenna Feed Aggregator",
+            "gemini://offpunk.net/" to "Offpunk",
+            "gemini://gem.sdf.org/" to "SDF Gemini Portal"
+        ).forEach { (url, label) ->
+            col.addView(makeLinkCard("=>", label, url, false, p) { navigate(url) })
+        }
+
+        mirror?.let { m ->
+            col.addView(divider(p, 16))
+            col.addView(fieldLabel("Active mirror verification", p))
+            col.addView(TextView(this).apply {
+                text = "Status: ${m.sigReason}\nAlg: ${m.manifest.alg}\nKey: ${m.manifest.keyB32}"
+                setTextColor(p.text); typeface = Typeface.MONOSPACE; setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                background = box(p.surface, if (m.sigOk) p.ok else p.warn, 10, 2)
+            })
+        }
+        panelHost.addView(sv)
+    }
+
+    /* ---------- 6. GEMINI INPUT PROMPT SCREEN (status 10 / 11) ---------- */
+
+    private fun renderGeminiInputScreen(p: Palette) {
+        topBar.addView(headerBackButton(p) { openScreen(Screen.READER) })
+        topBar.addView(topTitle(if (gemPromptSecret) "Secret Input (11)" else "Input Prompt (10)", p))
+        val (sv, col) = scrollablePanel(p)
+        col.addView(TextView(this).apply {
+            text = gemPromptText.ifBlank { "Server requested input:" }
+            setTextColor(p.text); setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f); typeface = bodyTypeface()
+        })
+        col.addView(fieldLabel(if (gemPromptSecret) "Hidden input (not saved in history)" else "Query input", p))
+        val inp = styledInput(
+            "Type response...", "", p,
+            if (gemPromptSecret) InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD else InputType.TYPE_CLASS_TEXT
+        )
+        col.addView(inp)
+        col.addView(actionBtn("Send", p, primary = true) {
+            val q = URLEncoder.encode(inp.text.toString(), "UTF-8").replace("+", "%20")
+            val base = gemPromptUrl.substringBefore('?')
+            fetchGemini("$base?$q", pushHistory = !gemPromptSecret)
+        }.apply { layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(14) } })
+        panelHost.addView(sv)
+    }
+
+    /* ---------- 7. MENU / APPEARANCE / BUNDLE SCREEN ---------- */
+
+    private fun renderMenuScreen(p: Palette) {
+        topBar.addView(headerBackButton(p) { openScreen(Screen.READER) })
+        topBar.addView(topTitle("Appearance & Tools", p))
+        val (sv, col) = scrollablePanel(p)
+
+        col.addView(fieldLabel("Theme", p))
+        col.addView(makeSegRow(listOf("light" to "Light", "sepia" to "Sepia", "dark" to "Dark", "amoled" to "AMOLED"), prefs.theme, p) {
+            prefs.theme = it; FolioCore.savePrefs(this, prefs); renderCurrentScreen()
+        })
+        col.addView(fieldLabel("Font", p))
+        col.addView(makeSegRow(listOf("serif" to "Serif", "sans" to "Sans", "mono" to "Mono"), prefs.font, p) {
+            prefs.font = it; FolioCore.savePrefs(this, prefs); renderCurrentScreen()
+        })
+        val sizeLbl = fieldLabel("Text size: ${prefs.sizeSp}sp", p)
+        col.addView(sizeLbl)
+        val previewTv = TextView(this).apply {
+            text = "Small protocols keep reading calm and focused."
+            setTextColor(p.text); setTextSize(TypedValue.COMPLEX_UNIT_SP, prefs.sizeSp.toFloat()); typeface = bodyTypeface()
+            setPadding(dp(12), dp(10), dp(12), dp(10)); background = box(p.surface, p.border, 10, 1)
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(8) }
+        }
+        col.addView(previewTv)
+        col.addView(SeekBar(this).apply {
+            max = 10; progress = (prefs.sizeSp - 14).coerceIn(0, 10)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, prog: Int, fromUser: Boolean) {
+                    val sz = 14 + prog; prefs.sizeSp = sz
+                    sizeLbl.text = "TEXT SIZE: ${sz}SP"
+                    previewTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sz.toFloat())
+                }
+                override fun onStartTrackingTouch(s: SeekBar?) {}
+                override fun onStopTrackingTouch(s: SeekBar?) { FolioCore.savePrefs(this@MainActivity, prefs) }
+            })
+        })
+
+        col.addView(divider(p, 16))
+        col.addView(fieldLabel("Publishing & Identity", p))
+        col.addView(makeLinkCard("=>", "Publish to GitHub Pages (1-click)", "Upload .folio, signed manifest & HTML", false, p) {
+            openScreen(Screen.PUBLISH)
+        })
+        col.addView(makeLinkCard("=>", "Keys & Host-Scoped Identity", "Site signing key + per-host derived ID", false, p) {
+            openScreen(Screen.KEY)
+        })
+        col.addView(makeLinkCard("=>", "Share .foliopack.json Bundle", "Export signed archive via Android Share", false, p) {
+            thread {
+                val json = FolioCore.exportBundleJson(pages)
+                runOnUiThread {
+                    try {
+                        val send = Intent(Intent.ACTION_SEND).apply {
+                            type = "application/json"
+                            putExtra(Intent.EXTRA_SUBJECT, "site.foliopack.json")
+                            putExtra(Intent.EXTRA_TEXT, json)
+                        }
+                        startActivity(Intent.createChooser(send, "Share Folio bundle"))
+                    } catch (e: Exception) {
+                        toast("Share failed: ${e.message}")
+                    }
+                }
+            }
+        })
+
+        col.addView(divider(p, 14))
+        col.addView(actionBtn(
+            if (confirmResetPending) "Tap again to restore default sample pages" else "Reset Sample Capsule",
+            p, danger = true
+        ) {
+            if (!confirmResetPending) {
+                confirmResetPending = true; renderCurrentScreen()
+            } else {
+                confirmResetPending = false
+                pages = LinkedHashMap(FolioCore.DEFAULT_PAGES)
+                FolioCore.savePages(this, pages)
+                showLocal("/index.folio", null)
+                toast("Sample capsule restored")
+            }
+        })
+        panelHost.addView(sv)
+    }
+
+    private fun makeSegRow(items: List<Pair<String, String>>, active: String, p: Palette, onPick: (String) -> Unit): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(4) }
+        }
+        items.forEachIndexed { idx, (value, label) ->
+            val sel = value == active
+            row.addView(TextView(this).apply {
+                text = label; gravity = Gravity.CENTER
+                setTextColor(if (sel) p.accent else p.text)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                setPadding(dp(6), dp(10), dp(6), dp(10))
+                background = box(if (sel) p.accentSoft else p.surface, if (sel) p.accent else p.border, 10, 2)
+                layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
+                    if (idx < items.lastIndex) rightMargin = dp(6)
+                }
+                setOnClickListener { onPick(value) }
+            })
+        }
+        return row
+    }
+
+    /* ---------- 8. PUBLISH SCREEN ---------- */
+
+    private fun renderPublishScreen(p: Palette) {
+        topBar.addView(headerBackButton(p) { openScreen(Screen.MENU) })
+        topBar.addView(topTitle("Publish to GitHub Pages", p))
+        val (sv, col) = scrollablePanel(p)
+        col.addView(fieldLabel("GitHub Username", p))
+        val ownerIn = styledInput("your-username", prefs.ghOwner, p)
+        col.addView(ownerIn)
+        col.addView(fieldLabel("Repository Name", p))
+        val repoIn = styledInput("my-folio", prefs.ghRepo, p)
+        col.addView(repoIn)
+        col.addView(fieldLabel("Branch", p))
+        val branchIn = styledInput("main", prefs.ghBranch, p)
+        col.addView(branchIn)
+        col.addView(fieldLabel("Fine-grained Token (Contents: Read & write)", p))
+        var showTok = false
+        val tokRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+        }
+        val tokenIn = styledInput(
+            "github_pat_...", prefs.ghToken, p,
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        ).apply { layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f) }
+        val eyeBtn = TextView(this).apply {
+            text = "Show"; setTextColor(p.accent); setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD); setPadding(dp(12), dp(10), dp(10), dp(10))
+            setOnClickListener {
+                showTok = !showTok
+                tokenIn.inputType = if (showTok) {
+                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                } else {
+                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                }
+                tokenIn.setSelection(tokenIn.text.length)
+                text = if (showTok) "Hide" else "Show"
+            }
+        }
+        tokRow.addView(tokenIn); tokRow.addView(eyeBtn); col.addView(tokRow)
+        val htmlChk = CheckBox(this).apply {
+            text = "Also upload zero-JS HTML pages"; setTextColor(p.text); isChecked = prefs.ghWriteHtml
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10); bottomMargin = dp(12) }
+        }
+        col.addView(htmlChk)
+
+        val statusTv = TextView(this).apply {
+            text = publishStatusText
+            setTextColor(
+                when {
+                    publishResultUrl.isNotEmpty() -> p.ok
+                    publishStatusText.startsWith("Publish failed") -> p.bad
+                    else -> p.text
+                }
+            )
+            typeface = Typeface.MONOSPACE; setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(dp(12), dp(12), dp(12), dp(12)); background = box(p.surface, p.border, 10, 2)
+            visibility = if (publishStatusText.isNotEmpty()) View.VISIBLE else View.GONE
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(14) }
+        }
+        publishStatusView = statusTv
+
+        col.addView(actionBtn(if (publishBusy) "Publishing..." else "Publish Now", p, primary = true) {
+            if (publishBusy) return@actionBtn
+            prefs.ghOwner = ownerIn.text.toString().trim()
+            prefs.ghRepo = repoIn.text.toString().trim()
+            prefs.ghBranch = branchIn.text.toString().trim().ifEmpty { "main" }
+            prefs.ghToken = tokenIn.text.toString().trim()
+            prefs.ghWriteHtml = htmlChk.isChecked
+            FolioCore.savePrefs(this, prefs)
+
+            publishBusy = true; publishResultUrl = ""; publishResultKey = ""
+            publishStatusText = "Signing manifest.folio..."
+            statusTv.text = publishStatusText
+            statusTv.setTextColor(p.text)
+            statusTv.visibility = View.VISIBLE
+
+            thread {
+                try {
+                    val (liveUrl, pubKey) = FolioCore.publishToGitHubPages(
+                        prefs.ghOwner, prefs.ghRepo, prefs.ghBranch, prefs.ghToken, pages, prefs.ghWriteHtml
+                    ) { status ->
+                        runOnUiThread {
+                            publishStatusText = status
+                            publishStatusView?.text = status
+                        }
+                    }
+                    runOnUiThread {
+                        publishBusy = false; publishResultUrl = liveUrl; publishResultKey = pubKey
+                        publishStatusText = "Published ✓ (Pages updates in ~30–60s)\n\nMirror URL:\n$liveUrl\n\nPinned Key:\n$pubKey"
+                        if (screen == Screen.PUBLISH) renderCurrentScreen()
+                    }
+                } catch (e: Exception) {
+                    runOnUiThread {
+                        publishBusy = false
+                        publishStatusText = "Publish failed:\n${e.message ?: "Unknown error"}"
+                        if (screen == Screen.PUBLISH) renderCurrentScreen()
+                    }
+                }
+            }
+        })
+        col.addView(statusTv)
+
+        if (publishResultUrl.isNotEmpty()) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) }
+            }
+            row.addView(actionBtn("Open Mirror", p, primary = true) { openMirror(publishResultUrl, publishResultKey) }
+                .apply { layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = dp(8) } })
+            row.addView(actionBtn("Copy URL", p) { copyText(publishResultUrl) }
+                .apply { layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f) })
+            col.addView(row)
+        }
+        panelHost.addView(sv)
+    }
+
+    /* ---------- 9. KEY & HOST-SCOPED IDENTITY SCREEN ---------- */
+
+    private fun renderKeyScreen(p: Palette) {
+        topBar.addView(headerBackButton(p) { openScreen(Screen.MENU) })
+        topBar.addView(topTitle("Keys & Identity", p))
+        val (sv, col) = scrollablePanel(p)
+        try {
+            val k = FolioCore.getOrCreateSiteKey()
+            val dnsLine = "_folio.example.com TXT \"v=folio1 k=${k.pubB32}\""
+            col.addView(fieldLabel("Site signing algorithm", p))
+            col.addView(TextView(this).apply {
+                text = k.alg; setTextColor(p.text); typeface = Typeface.MONOSPACE
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f); setPadding(dp(12), dp(10), dp(12), dp(10))
+                background = box(p.surface, p.border, 10, 1)
+            })
+            col.addView(fieldLabel("Public Key (base32)", p))
+            col.addView(TextView(this).apply {
+                text = k.pubB32; setTextColor(p.text); typeface = Typeface.MONOSPACE
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f); setPadding(dp(12), dp(10), dp(12), dp(10))
+                background = box(p.surface, p.border, 10, 1)
+            })
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) }
+            }
+            row.addView(actionBtn("Copy Key", p, primary = true) { copyText(k.pubB32) }
+                .apply { layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = dp(8) } })
+            row.addView(actionBtn("Copy DNS TXT", p) { copyText(dnsLine) }
+                .apply { layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f) })
+            col.addView(row)
+        } catch (e: Exception) {
+            col.addView(TextView(this).apply { text = "Key error: ${e.message}"; setTextColor(p.bad) })
+        }
+
+        col.addView(divider(p, 18))
+        col.addView(fieldLabel("Host-Scoped Client Identity (Unlinkable)", p))
+        val hostIn = styledInput("example.org", keyPreviewHost, p)
+        val derivedBox = TextView(this).apply {
+            text = FolioCore.deriveHostIdentity(this@MainActivity, keyPreviewHost)
+            setTextColor(p.accent); typeface = Typeface.MONOSPACE; setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(dp(12), dp(10), dp(12), dp(10)); background = box(p.surface, p.border, 10, 1)
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) }
+        }
+        col.addView(hostIn)
+        col.addView(actionBtn("Derive ID for Host", p) {
+            keyPreviewHost = hostIn.text.toString().trim().ifEmpty { "example.org" }
+            derivedBox.text = FolioCore.deriveHostIdentity(this, keyPreviewHost)
+        }.apply { layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) } })
+        col.addView(derivedBox)
+        col.addView(TextView(this).apply {
+            text = "Derived from a single local master seed via HKDF-Expand (HMAC-SHA256). Every site sees a completely different, unlinkable identifier."
+            setTextColor(p.muted); setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f); setPadding(0, dp(8), 0, 0)
+        })
+        panelHost.addView(sv)
+    }
+
+    /* ---------- 10. COMPOSER / text/folio-form SCREEN ---------- */
+
+    private fun renderComposerScreen(p: Palette) {
+        topBar.addView(headerBackButton(p) { openScreen(Screen.READER) })
+        topBar.addView(topTitle(composerLabel, p))
+        val (sv, col) = scrollablePanel(p)
+
+        val formPath = FolioCore.normalizePath(composerUri)
+        val formRaw = pages[formPath]
+        val fields = if (formRaw != null) FolioCore.parseFolioForm(formRaw) else emptyList()
+
+        val textInputs = linkedMapOf<String, EditText>()
+        val selectValues = linkedMapOf<String, String>()
+
+        if (fields.isNotEmpty()) {
+            col.addView(TextView(this).apply {
+                text = "Rendered from native text/folio-form ($formPath). Zero scripting."
+                setTextColor(p.muted); setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            })
+            fields.forEach { f ->
+                col.addView(fieldLabel(f.label, p))
+                when (f.kind) {
+                    "text" -> {
+                        val multi = f.name.contains("message", true)
+                        val et = styledInput(
+                            f.label, "", p,
+                            if (multi) InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE else InputType.TYPE_CLASS_TEXT
+                        ).apply { if (multi) { minLines = 3; gravity = Gravity.TOP or Gravity.START } }
+                        textInputs[f.name] = et; col.addView(et)
+                    }
+                    "secret" -> {
+                        val et = styledInput(f.label, "", p, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+                        textInputs[f.name] = et; col.addView(et)
+                    }
+                    "select" -> {
+                        val defaultOpt = f.options.firstOrNull() ?: ""
+                        selectValues[f.name] = defaultOpt
+                        val chipScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+                        val chipRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                        fun paintChips() {
+                            chipRow.removeAllViews()
+                            f.options.forEach { opt ->
+                                val sel = selectValues[f.name] == opt
+                                chipRow.addView(TextView(this).apply {
+                                    text = opt; setTextColor(if (sel) p.accent else p.text)
+                                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                                    typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                                    setPadding(dp(12), dp(8), dp(12), dp(8))
+                                    background = box(if (sel) p.accentSoft else p.surface, if (sel) p.accent else p.border, 99, 2)
+                                    layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { rightMargin = dp(6) }
+                                    setOnClickListener { selectValues[f.name] = opt; paintChips() }
+                                })
+                            }
+                        }
+                        paintChips(); chipScroll.addView(chipRow); col.addView(chipScroll)
+                    }
+                    "file" -> {
+                        val lbl = if (formPickedFileName.isEmpty()) "Tap to pick file" else "$formPickedFileName ($formPickedFileSize bytes)"
+                        col.addView(actionBtn(lbl, p) { launchFilePicker(REQ_FORM_FILE) })
+                    }
+                }
+            }
+        } else {
+            col.addView(fieldLabel("Message body", p))
+            val et = styledInput("Write your message...", "", p, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE)
+                .apply { minLines = 5; gravity = Gravity.TOP or Gravity.START }
+            textInputs["message"] = et; col.addView(et)
+        }
+
+        val wireBox = TextView(this).apply {
+            setTextColor(p.text); typeface = Typeface.MONOSPACE; setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setPadding(dp(12), dp(12), dp(12), dp(12)); background = box(p.surface, p.border, 10, 2)
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(12) }
+        }
+        col.addView(actionBtn("Preview F/1 Wire Frame", p, primary = true) {
+            val payload = StringBuilder()
+            textInputs.forEach { (k, v) -> payload.append("$k=${v.text}\n") }
+            selectValues.forEach { (k, v) -> payload.append("$k=$v\n") }
+            if (formPickedFileName.isNotEmpty()) payload.append("file=$formPickedFileName ($formPickedFileSize B)\n")
+            val frame = FolioCore.F1Framing.formatRequest(
+                "POST", "example.org", composerUri,
+                mapOf("type" to "text/plain"), payload.toString().toByteArray(Charsets.UTF_8)
+            )
+            wireBox.text = String(frame, Charsets.UTF_8)
+            wireBox.visibility = View.VISIBLE
+        }.apply { layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(14) } })
+        col.addView(wireBox)
+        panelHost.addView(sv)
+    }
+
+    /* ---------- Navigation, Gemini, DNS Bootstrap & Mirrors ---------- */
 
     private fun navigate(target: String, pushHistory: Boolean = true) {
-        if (target.startsWith("#")) {
-            scrollToAnchor(target.substring(1)); return
+        val t = target.trim()
+        if (t.startsWith("#")) {
+            if (screen != Screen.READER) openScreen(Screen.READER)
+            scrollToAnchor(t.substring(1)); return
         }
-        if (target.startsWith("http://") || target.startsWith("https://") || target.startsWith("mailto:")) {
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target))); return
+        if (t.startsWith("http://", true) || t.startsWith("https://", true) || t.startsWith("mailto:", true)) {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(t))); return
         }
-        if (pushHistory) {
-            history.addLast(HistEntry(isMirror, currentUri, mirror))
+        if (pushHistory && screen == Screen.READER) {
+            history.addLast(HistEntry(sourceKind, currentUri, mirror))
             if (history.size > 40) history.removeFirst()
         }
-        val pathPart = target.substringBefore('#')
-        val frag = target.substringAfter('#', "").ifEmpty { null }
         when {
-            pathPart.startsWith("folio://local") -> {
-                showLocal(FolioCore.normalizePath(pathPart.removePrefix("folio://local")), frag)
+            t.startsWith("gemini://", true) -> fetchGemini(t, pushHistory = false)
+            t.startsWith("folio://local", true) -> {
+                val p = t.substringAfter("folio://local").substringBefore('#')
+                val f = t.substringAfter('#', "").ifEmpty { null }
+                showLocal(FolioCore.normalizePath(p), f)
             }
-            pathPart.startsWith("folio://") -> {
-                toast("Raw TCP folio:// lands in v0.2 — opening mirror dialog")
-                showAddressDialog()
+            t.startsWith("folio://", true) -> resolveFolioHost(t)
+            sourceKind == SourceKind.GEMINI -> fetchGemini(FolioCore.resolveUri(currentUri, t), pushHistory = false)
+            sourceKind == SourceKind.MIRROR && mirror != null -> {
+                val pathPart = t.substringBefore('#'); val f = t.substringAfter('#', "").ifEmpty { null }
+                fetchMirrorPath(FolioCore.normalizePath(pathPart), f)
             }
-            isMirror && mirror != null -> fetchMirrorPath(FolioCore.normalizePath(pathPart), frag)
-            else -> showLocal(FolioCore.normalizePath(pathPart), frag)
+            else -> {
+                val pathPart = t.substringBefore('#'); val f = t.substringAfter('#', "").ifEmpty { null }
+                showLocal(FolioCore.normalizePath(pathPart), f)
+            }
+        }
+    }
+
+    private fun fetchGemini(url: String, pushHistory: Boolean) {
+        if (pushHistory && screen == Screen.READER) {
+            history.addLast(HistEntry(sourceKind, currentUri, mirror))
+            if (history.size > 40) history.removeFirst()
+        }
+        val frag = url.substringAfter('#', "").ifEmpty { null }
+        toast("Connecting via Gemini TLS...")
+        thread {
+            try {
+                val r = FolioCore.GeminiClient.fetch(url)
+                runOnUiThread {
+                    when (r.status) {
+                        10, 11 -> {
+                            gemPromptUrl = r.finalUrl
+                            gemPromptText = r.meta
+                            gemPromptSecret = (r.status == 11)
+                            openScreen(Screen.GEMINI_INPUT)
+                        }
+                        20 -> {
+                            sourceKind = SourceKind.GEMINI; mirror = null
+                            currentUri = r.finalUrl; currentBadge = "Gemini"; currentBadgeKind = "ok"
+                            currentBitmap = null
+                            when {
+                                r.mime == "text/gemini" || r.mime.isEmpty() -> {
+                                    renderMode = RenderMode.GEMINI
+                                    currentRaw = String(r.body, safeCharset(r.charset))
+                                }
+                                r.mime == "text/folio" -> {
+                                    renderMode = RenderMode.FOLIO
+                                    currentRaw = String(r.body, safeCharset(r.charset))
+                                }
+                                r.mime.startsWith("text/") -> {
+                                    renderMode = RenderMode.PLAIN
+                                    currentRaw = String(r.body, safeCharset(r.charset))
+                                }
+                                r.mime.startsWith("image/") -> {
+                                    val bmp = BitmapFactory.decodeByteArray(r.body, 0, r.body.size)
+                                    if (bmp != null) { renderMode = RenderMode.IMAGE; currentBitmap = bmp }
+                                    else { renderMode = RenderMode.FOLIO; currentRaw = "# Image Decode Failed\n\nMIME: `${r.mime}` (${r.body.size} bytes)\n" }
+                                }
+                                else -> {
+                                    renderMode = RenderMode.FOLIO
+                                    currentRaw = "# Binary Resource\n\nMIME: `${r.mime}`\nSize: ${r.body.size} bytes\n\nBinary download saving is not wired up yet in v0.3.\n"
+                                }
+                            }
+                            openScreen(Screen.READER)
+                            if (frag != null) scrollToAnchor(frag)
+                        }
+                        30, 31 -> {
+                            sourceKind = SourceKind.GEMINI; renderMode = RenderMode.FOLIO
+                            currentUri = r.finalUrl; currentBadge = "${r.status}"; currentBadgeKind = "warn"
+                            currentRaw = "# Redirect (${r.status})\n\n=> ${r.meta} Continue to ${r.meta}\n"
+                            openScreen(Screen.READER)
+                        }
+                        in 60..69 -> {
+                            sourceKind = SourceKind.GEMINI; renderMode = RenderMode.FOLIO
+                            currentUri = r.finalUrl; currentBadge = "${r.status}"; currentBadgeKind = "warn"
+                            currentRaw = "# Client Certificate Required (${r.status})\n\n${r.meta}\n\nClient certificates are skipped in this build.\n"
+                            openScreen(Screen.READER)
+                        }
+                        else -> {
+                            sourceKind = SourceKind.GEMINI; renderMode = RenderMode.FOLIO
+                            currentUri = r.finalUrl; currentBadge = "${r.status}"; currentBadgeKind = "bad"
+                            currentRaw = "# Gemini Error ${r.status}\n\n${r.meta}\n\n=> ${r.finalUrl} Retry\n"
+                            openScreen(Screen.READER)
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    sourceKind = SourceKind.GEMINI; renderMode = RenderMode.FOLIO
+                    currentUri = url; currentBadge = "ERR"; currentBadgeKind = "bad"
+                    currentRaw = "# Connection Failed\n\n${e.message ?: "Unknown network error"}\n\n=> $url Retry\n=> folio://local/index.folio Back to Local Home\n"
+                    openScreen(Screen.READER)
+                }
+            }
+        }
+    }
+
+    private fun safeCharset(name: String): Charset = try { Charset.forName(name) } catch (_: Exception) { Charsets.UTF_8 }
+
+    private fun resolveFolioHost(folioUri: String) {
+        val host = folioUri.removePrefix("folio://").substringBefore('/').substringBefore(':').trim()
+        if (host.isEmpty()) { toast("Invalid folio:// host"); return }
+        toast("Checking _folio.$host DNS TXT...")
+        thread {
+            val dns = FolioCore.lookupDnsTxt(host)
+            runOnUiThread {
+                if (dns?.mirrorUrl != null) {
+                    toast("Discovered mirror via DNS TXT")
+                    openMirror(dns.mirrorUrl, dns.keyB32 ?: "")
+                } else {
+                    sourceKind = SourceKind.LOCAL; renderMode = RenderMode.FOLIO
+                    currentUri = folioUri; currentBadge = "NO DNS"; currentBadgeKind = "warn"
+                    currentRaw = "# No Live Mirror Found for `$host`\n\nLooked up `_folio.$host` TXT record and found no `v=folio1 m=https://...` mirror.\n\nDirect TCP port 1966 (Noise XX/IK) requires a bundled Noise library.\n\n=> folio://local/index.folio Local Home\n"
+                    openScreen(Screen.READER)
+                }
+            }
         }
     }
 
     private fun goBack() {
-        val prev = history.removeLastOrNull() ?: return
-        isMirror = prev.isMirror
-        mirror = prev.mirrorState
-        if (isMirror && mirror != null) {
-            fetchMirrorPath(FolioCore.normalizePath(prev.uri.removePrefix(mirror!!.baseUrl)), null)
-        } else {
-            showLocal(FolioCore.normalizePath(prev.uri.removePrefix("folio://local")), null)
+        when {
+            screen == Screen.PUBLISH || screen == Screen.KEY -> openScreen(Screen.MENU)
+            screen != Screen.READER -> openScreen(Screen.READER)
+            history.isNotEmpty() -> {
+                val prev = history.removeLast()
+                sourceKind = prev.kind; mirror = prev.mirrorState
+                when (prev.kind) {
+                    SourceKind.GEMINI -> fetchGemini(prev.uri, pushHistory = false)
+                    SourceKind.MIRROR -> prev.mirrorState?.let {
+                        fetchMirrorPath(FolioCore.normalizePath(prev.uri.removePrefix(it.baseUrl)), null)
+                    }
+                    SourceKind.LOCAL -> showLocal(FolioCore.normalizePath(prev.uri.removePrefix("folio://local")), null)
+                }
+            }
         }
     }
 
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
-        if (history.isNotEmpty()) goBack() else super.onBackPressed()
+        if (screen != Screen.READER || history.isNotEmpty()) goBack() else super.onBackPressed()
     }
 
     private fun scrollToAnchor(slug: String) {
         val target = anchorViews[slug] ?: return
-        scrollView.post { scrollView.smoothScrollTo(0, target.top) }
+        readerScroll?.post { readerScroll?.smoothScrollTo(0, target.top) }
     }
 
     private fun showLocal(path: String, frag: String?) {
-        isMirror = false
-        mirror = null
+        sourceKind = SourceKind.LOCAL; mirror = null; renderMode = RenderMode.FOLIO; currentBitmap = null
         val p = FolioCore.normalizePath(path)
-        currentUri = "folio://local$p"
         val body = pages[p]
         if (body == null) {
+            currentUri = "folio://local/404"; currentBadge = "43"; currentBadgeKind = "warn"
             currentRaw = "# 43 Not Found\n\nNo local page at `$p`.\n\n=> /index.folio Back to Home\n"
-            currentTitle = renderDocument(currentRaw)
-            updateChrome("43", "warn")
-            return
+        } else {
+            currentUri = "folio://local$p"; currentBadge = "Local"; currentBadgeKind = ""
+            currentRaw = body
         }
-        currentRaw = body
-        currentTitle = renderDocument(body)
-        updateChrome("Local")
-        if (frag != null) scrollToAnchor(frag) else scrollView.scrollTo(0, 0)
+        openScreen(Screen.READER)
+        if (frag != null) scrollToAnchor(frag)
     }
 
     private fun openMirror(urlRaw: String, pinnedKeyRaw: String) {
         val baseUrl = urlRaw.trim().trimEnd('/')
-        if (!baseUrl.startsWith("https://")) {
-            toast("Enter an https:// mirror URL"); return
-        }
+        if (!baseUrl.startsWith("https://")) { toast("Enter an https:// mirror URL"); return }
         val pinned = pinnedKeyRaw.trim().lowercase(Locale.ROOT)
         toast("Fetching signed manifest.folio...")
         thread {
             try {
                 val mText = FolioCore.httpGetText("$baseUrl/manifest.folio")
-                val parsed = FolioCore.parseManifest(mText)
-                    ?: throw IllegalStateException("Missing manifest signature trailer")
+                val parsed = FolioCore.parseManifest(mText) ?: throw IllegalStateException("Missing manifest signature trailer")
                 if (pinned.isNotEmpty() && parsed.keyB32.lowercase(Locale.ROOT) != pinned) {
                     throw IllegalStateException("Key mismatch against pinned key!")
                 }
                 val (ok, reason) = FolioCore.verifyManifest(parsed)
                 mirror = MirrorState(baseUrl, pinned.ifEmpty { parsed.keyB32 }, parsed, ok, reason)
-                isMirror = true
+                sourceKind = SourceKind.MIRROR
                 runOnUiThread { fetchMirrorPath("/index.folio", null) }
             } catch (e: Exception) {
                 runOnUiThread { toast("Mirror error: ${e.message}") }
@@ -832,370 +1928,125 @@ class MainActivity : Activity() {
 
     private fun fetchMirrorPath(path: String, frag: String?) {
         val m = mirror ?: return
-        currentUri = "${m.baseUrl}$path"
+        val fullUrl = "${m.baseUrl}$path"
+        currentUri = fullUrl; renderMode = RenderMode.FOLIO; currentBitmap = null
         val entry = m.manifest.files[path]
         if (entry == null) {
-            renderDocument("# 43 Not Found\n\n`$path` is not in the signed manifest.\n\n=> /index.folio Mirror Home\n")
-            updateChrome("43", "warn"); return
+            currentBadge = "43"; currentBadgeKind = "warn"
+            currentRaw = "# 43 Not Found\n\n`$path` is not in the signed manifest.\n\n=> /index.folio Mirror Home\n"
+            openScreen(Screen.READER); return
+        }
+        val cached = FolioCore.mirrorCacheGet(this, fullUrl, entry.hash)
+        if (cached != null) {
+            currentRaw = cached
+            currentBadge = if (m.sigOk) "Cached ✓" else "Cached"
+            currentBadgeKind = if (m.sigOk) "ok" else "warn"
+            openScreen(Screen.READER)
+            if (frag != null) scrollToAnchor(frag)
+            return
         }
         thread {
             try {
-                val text = FolioCore.httpGetText("${m.baseUrl}$path")
+                val text = FolioCore.httpGetText(fullUrl)
                 if (entry.hash.startsWith("sha256:")) {
                     val actual = "sha256:" + FolioCore.sha256B32(text)
                     if (actual != entry.hash) {
                         runOnUiThread {
-                            renderDocument("# Tamper Alert\n\nDigest mismatch on `$path`. Blocked.\n\n=> /index.folio Mirror Home\n")
-                            updateChrome("HASH ERR", "bad")
-                        }
-                        return@thread
+                            currentBadge = "HASH ERR"; currentBadgeKind = "bad"
+                            currentRaw = "# Tamper Alert\n\nDigest mismatch on `$path`. Content blocked.\n\n=> /index.folio Mirror Home\n"
+                            openScreen(Screen.READER)
+                        }; return@thread
                     }
+                    FolioCore.mirrorCachePut(this, fullUrl, entry.hash, text)
                 }
                 runOnUiThread {
                     currentRaw = text
-                    currentTitle = renderDocument(text)
-                    updateChrome(if (m.sigOk) "Signed ✓" else "Unverified", if (m.sigOk) "ok" else "warn")
-                    if (frag != null) scrollToAnchor(frag) else scrollView.scrollTo(0, 0)
+                    currentBadge = if (m.sigOk) "Signed ✓" else "Unverified"
+                    currentBadgeKind = if (m.sigOk) "ok" else "warn"
+                    openScreen(Screen.READER)
+                    if (frag != null) scrollToAnchor(frag)
                 }
             } catch (e: Exception) {
                 runOnUiThread {
-                    renderDocument("# 50 Error\n\n${e.message}\n\n=> folio://local/index.folio Local Home\n")
-                    updateChrome("50", "bad")
+                    currentBadge = "50"; currentBadgeKind = "bad"
+                    currentRaw = "# 50 Error\n\n${e.message}\n\n=> folio://local/index.folio Local Home\n"
+                    openScreen(Screen.READER)
                 }
             }
         }
     }
-
-    /* ---------- Dialogs ---------- */
 
     private fun toggleBookmark() {
         val idx = bookmarks.indexOfFirst { it.uri == currentUri }
-        if (idx == -1) {
+        val isNowBookmarked = if (idx == -1) {
             bookmarks.add(Bookmark(currentUri, currentTitle))
             toast("Bookmarked")
+            true
         } else {
             bookmarks.removeAt(idx)
             toast("Bookmark removed")
+            false
         }
         FolioCore.saveBookmarks(this, bookmarks)
-        updateChrome(badgeView.text.toString())
+        readerBmIcon?.text = if (isNowBookmarked) "★" else "☆"
     }
 
-    private fun showAddressDialog() {
-        val col = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(12), dp(20), dp(4))
-        }
-        val urlIn = EditText(this).apply {
-            hint = "https://user.github.io/my-folio"
-            setText(mirror?.baseUrl ?: "")
-            inputType = InputType.TYPE_TEXT_VARIATION_URI
-        }
-        val keyIn = EditText(this).apply {
-            hint = "Optional pinned key (base32)"
-            setText(mirror?.pinnedKey ?: "")
-        }
-        col.addView(urlIn); col.addView(keyIn)
-        AlertDialog.Builder(this)
-            .setTitle("Open HTTPS Mirror")
-            .setView(col)
-            .setPositiveButton("Open") { _, _ -> openMirror(urlIn.text.toString(), keyIn.text.toString()) }
-            .setNeutralButton("Local Home") { _, _ -> navigate("folio://local/index.folio") }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
-    private fun showPagesDialog() {
-        val sorted = pages.keys.sorted().toTypedArray()
-        val labels = sorted.map { p ->
-            val t = FolioCore.parseFrontmatter(pages[p] ?: "").meta["title"] ?: p
-            "$t\n$p"
-        }.toTypedArray()
-        AlertDialog.Builder(this)
-            .setTitle("Local Capsule Pages")
-            .setItems(labels) { _, which -> navigate("folio://local${sorted[which]}") }
-            .setPositiveButton("+ New Page") { _, _ -> showNewPageDialog() }
-            .setNeutralButton("Import File") { _, _ -> launchImportPicker() }
-            .setNegativeButton("Close", null)
-            .show()
-    }
-
-    private fun showNewPageDialog() {
-        val input = EditText(this).apply { hint = "/notes/hello.folio"; setText("/notes/new.folio") }
-        AlertDialog.Builder(this)
-            .setTitle("New Page Path")
-            .setView(input)
-            .setPositiveButton("Create") { _, _ ->
-                var path = FolioCore.normalizePath(input.text.toString())
-                if (!path.contains('.')) path += ".folio"
-                if (!pages.containsKey(path)) {
-                    val title = path.substringAfterLast('/').removeSuffix(".folio").replace(Regex("[-_]"), " ")
-                    pages[path] = "---\ntitle: $title\ndate: ${FolioCore.todayIso()}\nlang: en\n---\n\n# $title\n\nWrite here...\n\n=> /index.folio Back to Home\n"
-                    FolioCore.savePages(this, pages)
-                }
-                showLocal(path, null)
-                showEditorDialog()
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
-    private fun showEditorDialog() {
-        if (isMirror) { toast("Remote mirrors are read-only"); return }
-        val path = FolioCore.normalizePath(currentUri.removePrefix("folio://local"))
-        val wrap = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(8), dp(12), dp(4))
-        }
-        val chipsScroll = HorizontalScrollView(this)
-        val chipsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val ed = EditText(this).apply {
-            setText(pages[path] ?: "")
-            typeface = Typeface.MONOSPACE
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-            gravity = Gravity.TOP
-            minLines = 10
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
-        }
-        val snippets = listOf(
-            "# " to "# ", "## " to "## ", "=> " to "=> /path Label",
-            "=! " to "=! /img.webp Alt text", "=? " to "=? /post Label",
-            "```" to "```caption\ncode\n```", "*em*" to "*text*", "**b**" to "**text**"
-        )
-        for ((lbl, ins) in snippets) {
-            chipsRow.addView(Button(this).apply {
-                text = lbl; isAllCaps = false
-                setOnClickListener {
-                    val s = ed.selectionStart.coerceAtLeast(0)
-                    ed.text.insert(s, ins)
-                }
-            })
-        }
-        chipsScroll.addView(chipsRow)
-        wrap.addView(chipsScroll)
-        wrap.addView(ed)
-
-        val builder = AlertDialog.Builder(this)
-            .setTitle("Edit $path")
-            .setView(wrap)
-            .setPositiveButton("Save") { _, _ ->
-                pages[path] = ed.text.toString()
-                FolioCore.savePages(this, pages)
-                showLocal(path, null)
-                toast("Saved")
-            }
-            .setNegativeButton("Cancel", null)
-        if (path != "/index.folio") {
-            builder.setNeutralButton("Delete") { _, _ ->
-                pages.remove(path)
-                FolioCore.savePages(this, pages)
-                showLocal("/index.folio", null)
-                toast("Deleted $path")
-            }
-        }
-        builder.show()
-    }
-
-    private fun showBookmarksDialog() {
-        if (bookmarks.isEmpty()) { toast("Tap ☆ to save a bookmark"); return }
-        val labels = bookmarks.map { "${it.title}\n${it.uri}" }.toTypedArray()
-        AlertDialog.Builder(this)
-            .setTitle("Saved Bookmarks")
-            .setItems(labels) { _, i -> navigate(bookmarks[i].uri) }
-            .setNegativeButton("Close", null)
-            .show()
-    }
-
-    private fun showComposerDialog(uri: String, label: String) {
-        val input = EditText(this).apply {
-            hint = "Write your message..."
-            minLines = 3
-            gravity = Gravity.TOP
-        }
-        AlertDialog.Builder(this)
-            .setTitle(label)
-            .setMessage("Preview local POST wire frame (no network request sent):")
-            .setView(input)
-            .setPositiveButton("Preview") { _, _ ->
-                val msg = input.text.toString()
-                val size = msg.toByteArray(Charsets.UTF_8).size
-                AlertDialog.Builder(this)
-                    .setTitle("F/1 POST Frame")
-                    .setMessage("POST example.org $uri F/1\ntype: text/plain\nsize: $size\n\n$msg")
-                    .setPositiveButton("OK", null)
-                    .show()
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
-    private fun showMenuDialog() {
-        val options = arrayOf(
-            "Theme: ${prefs.theme.replaceFirstChar { it.uppercase() }}",
-            "Font: ${prefs.font.replaceFirstChar { it.uppercase() }}",
-            "Text size (${prefs.sizeSp}sp)",
-            "Publish to GitHub Pages (1-click)",
-            "Show / copy site signing key",
-            "Reset sample capsule"
-        )
-        AlertDialog.Builder(this)
-            .setTitle("Folio Menu")
-            .setItems(options) { _, which ->
-                when (which) {
-                    0 -> pickOption("Theme", arrayOf("sepia", "light", "dark", "amoled")) {
-                        prefs.theme = it; FolioCore.savePrefs(this, prefs); applyThemeToChrome(); renderDocument(currentRaw)
-                    }
-                    1 -> pickOption("Font", arrayOf("serif", "sans", "mono")) {
-                        prefs.font = it; FolioCore.savePrefs(this, prefs); renderDocument(currentRaw)
-                    }
-                    2 -> showSizeDialog()
-                    3 -> showPublishDialog()
-                    4 -> showKeyDialog()
-                    5 -> {
-                        pages = LinkedHashMap(FolioCore.DEFAULT_PAGES)
-                        FolioCore.savePages(this, pages)
-                        showLocal("/index.folio", null)
-                        toast("Sample capsule restored")
-                    }
-                }
-            }
-            .setNegativeButton("Close", null)
-            .show()
-    }
-
-    private fun pickOption(title: String, items: Array<String>, onPick: (String) -> Unit) {
-        AlertDialog.Builder(this).setTitle(title)
-            .setItems(items) { _, i -> onPick(items[i]) }.show()
-    }
-
-    private fun showSizeDialog() {
-        val lbl = TextView(this).apply {
-            text = "${prefs.sizeSp}sp"; gravity = Gravity.CENTER; setPadding(0, dp(14), 0, dp(8))
-        }
-        val seek = SeekBar(this).apply {
-            max = 10; progress = (prefs.sizeSp - 14).coerceIn(0, 10)
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(s: SeekBar?, p: Int, f: Boolean) { lbl.text = "${14 + p}sp" }
-                override fun onStartTrackingTouch(s: SeekBar?) {}
-                override fun onStopTrackingTouch(s: SeekBar?) {}
-            })
-        }
-        val col = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; setPadding(dp(20), 0, dp(20), dp(12))
-            addView(lbl); addView(seek)
-        }
-        AlertDialog.Builder(this).setTitle("Text Size").setView(col)
-            .setPositiveButton("Apply") { _, _ ->
-                prefs.sizeSp = 14 + seek.progress
-                FolioCore.savePrefs(this, prefs)
-                renderDocument(currentRaw)
-            }.show()
-    }
-
-    private fun showKeyDialog() {
-        try {
-            val k = FolioCore.getOrCreateSiteKey()
-            val txt = "Algorithm: ${k.alg}\nPublic Key (base32):\n${k.pubB32}"
-            AlertDialog.Builder(this)
-                .setTitle("Site Signing Key")
-                .setMessage(txt)
-                .setPositiveButton("Copy Key") { _, _ -> copyText(k.pubB32) }
-                .setNegativeButton("Close", null)
-                .show()
-        } catch (e: Exception) {
-            toast("Key error: ${e.message}")
-        }
-    }
-
-    private fun showPublishDialog() {
-        val col = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(8), dp(20), dp(4))
-        }
-        val ownerIn = EditText(this).apply { hint = "GitHub username"; setText(prefs.ghOwner) }
-        val repoIn = EditText(this).apply { hint = "Site repo (e.g. my-folio)"; setText(prefs.ghRepo) }
-        val branchIn = EditText(this).apply { hint = "Branch (default: main)"; setText(prefs.ghBranch) }
-        val tokenIn = EditText(this).apply {
-            hint = "Fine-grained token (Contents: Read & write)"
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            setText(prefs.ghToken)
-        }
-        val htmlChk = CheckBox(this).apply {
-            text = "Also publish zero-JS HTML pages"
-            isChecked = prefs.ghWriteHtml
-        }
-        listOf(ownerIn, repoIn, branchIn, tokenIn, htmlChk).forEach { col.addView(it) }
-
-        AlertDialog.Builder(this)
-            .setTitle("Publish to GitHub Pages")
-            .setView(col)
-            .setPositiveButton("Publish Now") { _, _ ->
-                prefs.ghOwner = ownerIn.text.toString().trim()
-                prefs.ghRepo = repoIn.text.toString().trim()
-                prefs.ghBranch = branchIn.text.toString().trim().ifEmpty { "main" }
-                prefs.ghToken = tokenIn.text.toString().trim()
-                prefs.ghWriteHtml = htmlChk.isChecked
-                FolioCore.savePrefs(this, prefs)
-                runOneClickPublish()
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
-    private fun runOneClickPublish() {
-        val progText = TextView(this).apply {
-            text = "Signing manifest.folio..."; setPadding(dp(20), dp(16), dp(20), dp(16))
-        }
-        val dlg = AlertDialog.Builder(this)
-            .setTitle("Publishing...")
-            .setView(progText)
-            .setCancelable(false)
-            .show()
-        thread {
-            try {
-                val (liveUrl, pubKey) = FolioCore.publishToGitHubPages(
-                    prefs.ghOwner, prefs.ghRepo, prefs.ghBranch, prefs.ghToken,
-                    pages, prefs.ghWriteHtml
-                ) { status -> runOnUiThread { progText.text = status } }
-                runOnUiThread {
-                    dlg.dismiss()
-                    AlertDialog.Builder(this)
-                        .setTitle("Published ✓")
-                        .setMessage("GitHub Pages updates in ~30–60s.\n\nMirror URL:\n$liveUrl\n\nPinned Key:\n$pubKey")
-                        .setPositiveButton("Open Mirror") { _, _ -> openMirror(liveUrl, pubKey) }
-                        .setNeutralButton("Copy URL") { _, _ -> copyText(liveUrl) }
-                        .setNegativeButton("Done", null)
-                        .show()
-                }
-            } catch (e: Exception) {
-                runOnUiThread {
-                    dlg.dismiss()
-                    AlertDialog.Builder(this)
-                        .setTitle("Publish Failed")
-                        .setMessage(e.message ?: "Unknown error")
-                        .setPositiveButton("OK", null)
-                        .show()
-                }
-            }
-        }
-    }
-
-    private fun launchImportPicker() {
+    private fun launchFilePicker(reqCode: Int) {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = "*/*"
+            addCategory(Intent.CATEGORY_OPENABLE); type = "*/*"
         }
         @Suppress("DEPRECATION")
-        startActivityForResult(intent, REQ_IMPORT_FILE)
+        startActivityForResult(intent, reqCode)
     }
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == REQ_IMPORT_FILE && resultCode == RESULT_OK) {
-            val uri = data?.data ?: return
+        if (resultCode != RESULT_OK) return
+        val uri = data?.data ?: return
+        if (requestCode == REQ_FORM_FILE) {
+            try {
+                val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: ByteArray(0)
+                formPickedFileName = uri.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':') ?: "file"
+                formPickedFileSize = bytes.size
+                openScreen(Screen.COMPOSER)
+            } catch (e: Exception) { toast("File pick failed: ${e.message}") }
+            return
+        }
+        if (requestCode == REQ_IMPORT_FILE) {
             try {
                 val text = contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.readText() ?: return
+                if (text.trimStart().startsWith("{")) {
+                    try {
+                        val bundle = JSONObject(text)
+                        val pObj = bundle.optJSONObject("pages")
+                        if (bundle.optString("format") == "foliopack-json-1" && pObj != null) {
+                            var status = "Imported unsigned bundle"
+                            val manText = bundle.optString("manifest", "")
+                            if (manText.isNotEmpty() && manText != "null") {
+                                FolioCore.parseManifest(manText)?.let { pm ->
+                                    val (ok, reason) = FolioCore.verifyManifest(pm)
+                                    status = if (ok) "Bundle verified ✓ & imported" else "Bundle warning: $reason"
+                                }
+                            }
+                            val iter = pObj.keys()
+                            while (iter.hasNext()) {
+                                val k = iter.next()
+                                pages[k] = pObj.getString(k)
+                            }
+                            FolioCore.savePages(this, pages)
+                            showLocal("/index.folio", null)
+                            toast(status)
+                            return
+                        }
+                    } catch (_: Exception) {
+                        // Fall through to plain page import
+                    }
+                }
                 val rawName = uri.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':') ?: "imported"
                 val base = rawName.substringBeforeLast('.').replace(Regex("[^a-zA-Z0-9_-]"), "-")
-                val path = FolioCore.normalizePath("/imported/$base.folio")
+                val ext = if (rawName.endsWith(".form", true)) "form" else "folio"
+                val path = FolioCore.normalizePath("/imported/$base.$ext")
                 pages[path] = text
                 FolioCore.savePages(this, pages)
                 showLocal(path, null)
