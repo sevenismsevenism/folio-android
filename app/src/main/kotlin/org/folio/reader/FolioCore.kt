@@ -11,7 +11,9 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
 import java.net.HttpURLConnection
+import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.SocketException
 import java.net.URI
 import java.net.URL
@@ -798,7 +800,7 @@ object FolioCore {
         return out
     }
 
-    /* ---------- Live Gemini Client (TCP :1965 + TLS, certs ignored for now) ---------- */
+    /* ---------- Live Gemini Client (dual-stack IPv4/IPv6 fallback + TLS) ---------- */
 
     object GeminiClient {
         private val trustAll = arrayOf<TrustManager>(object : X509TrustManager {
@@ -818,6 +820,7 @@ object FolioCore {
                 return GeminiResult(59, "Not a gemini:// URI", "", "UTF-8", ByteArray(0), clean)
             }
             val host = uri.host ?: return GeminiResult(59, "Missing host in URI", "", "UTF-8", ByteArray(0), clean)
+            val cleanHost = host.trim('[', ']')
             val port = if (uri.port > 0) uri.port else 1965
             val path = if (uri.rawPath.isNullOrEmpty()) "/" else uri.rawPath
             val queryPart = if (uri.rawQuery != null) "?${uri.rawQuery}" else ""
@@ -828,14 +831,45 @@ object FolioCore {
                 return GeminiResult(59, "Gemini URL exceeds 1024 bytes", "", "UTF-8", ByteArray(0), normalizedUrl)
             }
 
+            // Try every DNS address (fixes immediate ENETUNREACH when AAAA is listed before A)
+            val addresses = try {
+                InetAddress.getAllByName(cleanHost)
+            } catch (e: Exception) {
+                return GeminiResult(50, "DNS lookup failed for $cleanHost: ${e.message}", "", "UTF-8", ByteArray(0), normalizedUrl)
+            }
+
+            var connectedPlain: Socket? = null
+            var lastErr: Exception? = null
+            for (addr in addresses) {
+                val s = Socket()
+                try {
+                    s.connect(InetSocketAddress(addr, port), 10_000)
+                    connectedPlain = s
+                    break
+                } catch (e: Exception) {
+                    lastErr = e
+                    try { s.close() } catch (_: Exception) {}
+                }
+            }
+            if (connectedPlain == null) {
+                val tried = addresses.joinToString(", ") { it.hostAddress ?: "?" }
+                val detail = lastErr?.message ?: "No reachable address"
+                return GeminiResult(
+                    50,
+                    "Could not reach $cleanHost:$port ($detail). Tried: $tried",
+                    "", "UTF-8", ByteArray(0), normalizedUrl
+                )
+            }
+
             val ctx = SSLContext.getInstance("TLS").apply { init(null, trustAll, SecureRandom()) }
-            val socket = ctx.socketFactory.createSocket() as SSLSocket
+            var socket: SSLSocket? = null
             try {
-                socket.connect(InetSocketAddress(host, port), 10_000)
+                connectedPlain.soTimeout = 15_000
+                socket = ctx.socketFactory.createSocket(connectedPlain, cleanHost, port, true) as SSLSocket
                 socket.soTimeout = 15_000
-                if (!Regex("^[0-9.]+$").matches(host) && !host.contains(':')) {
+                if (!Regex("^[0-9.]+$").matches(cleanHost) && !cleanHost.contains(':')) {
                     val params = socket.sslParameters
-                    params.serverNames = listOf(SNIHostName(host))
+                    params.serverNames = listOf(SNIHostName(cleanHost))
                     socket.sslParameters = params
                 }
                 socket.startHandshake()
@@ -895,7 +929,8 @@ object FolioCore {
                 }
                 return GeminiResult(20, mimeFull, mime, charset, bodyOut.toByteArray(), normalizedUrl)
             } finally {
-                try { socket.close() } catch (_: Exception) {}
+                try { socket?.close() } catch (_: Exception) {}
+                try { connectedPlain.close() } catch (_: Exception) {}
             }
         }
     }
